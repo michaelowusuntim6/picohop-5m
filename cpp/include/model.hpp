@@ -1,0 +1,84 @@
+#pragma once
+
+#include "kv_cache.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace picohop {
+
+struct ModelHeader {
+    uint32_t magic = 0;
+    uint32_t version = 0;
+    uint32_t dtype = 0;
+    uint32_t vocab_size = 0;
+    uint32_t d_model = 0;
+    uint32_t n_layers = 0;
+    uint32_t n_q_heads = 0;
+    uint32_t n_kv_heads = 0;
+    uint32_t d_ff = 0;
+    uint32_t max_seq_len = 0;
+    uint32_t swa_window = 0;
+    uint32_t kv_share_factor = 0;
+    float rope_theta = 0.0f;
+    float rms_norm_eps = 0.0f;
+    uint32_t global_layer_mask = 0;
+    uint32_t tie_embeddings = 0;
+    uint32_t use_csa2 = 0;
+    uint32_t use_fp8_kv = 0;
+    uint32_t use_q8_local_kv = 0;
+    uint32_t fp8_e4m3_max = 0;
+    uint64_t total_params = 0;
+
+    uint32_t head_dim() const { return n_q_heads ? d_model / n_q_heads : 0; }
+};
+
+struct LayerWeights {
+    std::vector<float> attn_norm, q_norm, k_norm, ffn_norm;
+    std::vector<float> wq, wk, wv, wo;
+    std::vector<float> w_gate, w_up, w_down;
+    bool has_kv = false;
+};
+
+struct ModelWeights {
+    ModelHeader header;
+    std::vector<float> tok_embeddings;  // [vocab, d_model], tied with LM head
+    std::vector<float> final_norm;
+    std::vector<LayerWeights> layers;
+};
+
+class Model {
+public:
+    bool load(const std::string& path);
+
+    // Reset KV cache and position before a fresh sequence.
+    void reset();
+
+    // Advance one token at absolute position pos; writes vocab logits for it.
+    bool step(uint16_t token, uint32_t pos, float* logits);
+
+    // Full forward over n tokens from a reset cache; returns final logits.
+    bool forward(const uint16_t* tokens, size_t n, float* logits);
+
+    const ModelHeader& header() const { return w_.header; }
+    const HybridKVCache& kv() const { return kv_; }
+
+private:
+    void build_rope_tables();
+    void rmsnorm(const float* x, const float* g, float* out, uint32_t n) const;
+    void apply_rope(float* v, uint32_t pos) const;
+    static void matvec(const float* w, uint32_t rows, uint32_t cols,
+                       const float* x, float* y);
+
+    ModelWeights w_;
+    HybridKVCache kv_;
+    std::vector<float> rope_cos_, rope_sin_;
+
+    // Reusable scratch buffers (never part of the KV budget).
+    std::vector<float> x_, xn_, xf_, q_, kraw_, vraw_, ksrc_, krd_;
+    std::vector<float> o_, xb_, gate_, up_, downin_, scores_, kvec_, vvec_, ybuf_;
+};
+
+}  // namespace picohop
