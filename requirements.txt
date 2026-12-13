@@ -1,0 +1,5 @@
+# Minimal Python dependencies for PicoHop-5M.
+# CPU-only PyTorch is sufficient (no CUDA in the training/inference path).
+numpy>=1.24
+torch>=2.2
+tqdm>=4.64

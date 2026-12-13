@@ -1,0 +1,27 @@
+# Build artifacts
+build/
+bin/
+*.o
+*.a
+
+# Generated data and weights
+data/
+checkpoints/
+*.bin
+*.shard
+*.trie
+vocab_counts.npy
+temp_model.bin
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local virtual environment
+.venv/
+venv/
+
+# Logs / scratch
+*.log
+*.out
