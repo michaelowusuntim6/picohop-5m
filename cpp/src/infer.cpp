@@ -74,6 +74,7 @@ void usage() {
 int main(int argc, char** argv) {
     using namespace picohop;
     std::string model_path, trie_path, prompt, ids_str, logits_path;
+    int threads = 4;
     int n_gen = 64;
     int prompt_repeat = 0;
     bool measure = false;
@@ -104,7 +105,9 @@ int main(int argc, char** argv) {
             prompt_repeat = std::atoi(value().c_str());
         } else if (a == "--measure") {
             measure = true;
-        } else if (!a.empty() && a[0] != '-') {
+        } else if (a == "--threads" && i + 1 < argc) {
+            threads = std::atoi(value().c_str());
+        } else if (!a.empty() && (a[0] != '-' || a == "-")) {
             if (positional == 0 && model_path.empty()) model_path = a;
             else if (positional == 1 && trie_path.empty()) trie_path = a;
             else if (prompt.empty()) prompt = a;
@@ -118,6 +121,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "infer: failed to load model %s\n", model_path.c_str());
         return 1;
     }
+    model.set_threads(threads);
     const ModelHeader& h = model.header();
     TrieVocab vocab;
     const bool have_vocab = trie_path != "-";
@@ -154,9 +158,7 @@ int main(int argc, char** argv) {
 
     std::vector<float> logits(h.vocab_size, 0.0f);
     const auto t0 = Clock::now();
-    for (size_t i = 0; i < prompt_tokens.size(); ++i) {
-        if (!model.step(prompt_tokens[i], static_cast<uint32_t>(i), logits.data())) return 1;
-    }
+    if (!model.forward_prefill(prompt_tokens.data(), prompt_tokens.size(), logits.data())) return 1;
     const double prefill_s = std::chrono::duration<double>(Clock::now() - t0).count();
 
     if (!logits_path.empty()) {
@@ -195,6 +197,9 @@ int main(int argc, char** argv) {
                 model.kv().local_bytes(), model.kv().reader_global_bytes());
     std::printf("flags: use_csa2=%u use_fp8_kv=%u\n", h.use_csa2, h.use_fp8_kv);
     std::printf("output: %s\n", text.c_str());
+#ifdef PROFILE
+    dump_model_profile();
+#endif
     if (measure) {
         std::printf("measure_prefill_tokens=%zu\n", prompt_tokens.size());
         std::printf("measure_prefill_seconds=%.4f\n", prefill_s);

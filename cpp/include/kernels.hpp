@@ -1,0 +1,22 @@
+#pragma once
+
+#include <cstddef>
+
+namespace picohop {
+
+// y = RMSNorm(x + residual, gamma); *inv receives 1/sqrt(mean + eps).
+void rmsnorm_add(const float* x, const float* residual, const float* gamma,
+                 float* y, float* inv, int n, float eps);
+
+// out[i] = SiLU(gate[i]) * up[i]  (one pass, no intermediate SiLU buffer).
+void swiglu_act(const float* gate, const float* up, float* out, int n);
+
+// Numerically stable fused softmax + cross-entropy: returns -log p[target].
+float softmax_ce(const float* logits, int n, int target);
+
+// AdamW with bias correction and decoupled weight decay, one pass.
+void adamw_step(float* theta, float* m, float* v, const float* g, size_t n,
+                float lr, float beta1, float beta2, float eps,
+                float weight_decay, int step);
+
+}  // namespace picohop

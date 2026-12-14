@@ -1,0 +1,1 @@
+/usr/bin/c++ -DPROFILE -O3 -march=native -DNDEBUG -Wl,--dependency-file=CMakeFiles/test_tokenizer.dir/link.d CMakeFiles/test_tokenizer.dir/tests/test_tokenizer.cpp.o -o /home/mike/Documents/picohop-5m/bin/test_tokenizer  libpicohop_core.a

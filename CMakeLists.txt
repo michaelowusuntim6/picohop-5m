@@ -26,6 +26,9 @@ set(PICOHOP_CORE_SOURCES
   cpp/src/fp8_kv.cpp
   cpp/src/kv_cache.cpp
   cpp/src/model.cpp
+  cpp/src/gemm.cpp
+  cpp/src/kernels.cpp
+  cpp/src/thread_pool.cpp
 )
 
 add_library(picohop_core STATIC ${PICOHOP_CORE_SOURCES})
@@ -44,6 +47,13 @@ target_link_libraries(test_tokenizer PRIVATE picohop_core)
 add_executable(test_kv_cache tests/test_kv_cache.cpp)
 target_link_libraries(test_kv_cache PRIVATE picohop_core)
 
+add_executable(test_gemm tests/test_gemm.cpp)
+target_link_libraries(test_gemm PRIVATE picohop_core)
+
+add_executable(test_kernels tests/test_kernels.cpp)
+target_link_libraries(test_kernels PRIVATE picohop_core)
+
 enable_testing()
 add_test(NAME tokenizer COMMAND test_tokenizer)
 add_test(NAME kv_cache COMMAND test_kv_cache)
+add_test(NAME gemm COMMAND test_gemm)

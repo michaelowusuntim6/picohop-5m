@@ -1,11 +1,17 @@
 #pragma once
 
 #include "kv_cache.hpp"
+#include "thread_pool.hpp"
 
 #include <cstddef>
+#include <memory>
 #include <cstdint>
 #include <string>
 #include <vector>
+
+#ifdef PROFILE
+void dump_model_profile();
+#endif
 
 namespace picohop {
 
@@ -39,12 +45,15 @@ struct LayerWeights {
     std::vector<float> attn_norm, q_norm, k_norm, ffn_norm;
     std::vector<float> wq, wk, wv, wo;
     std::vector<float> w_gate, w_up, w_down;
+    // Transposed copies for row-major GEMM: out = X * W^T.
+    std::vector<float> wq_t, wk_t, wv_t, wo_t, wgate_t, wup_t, wdown_t;
     bool has_kv = false;
 };
 
 struct ModelWeights {
     ModelHeader header;
     std::vector<float> tok_embeddings;  // [vocab, d_model], tied with LM head
+    std::vector<float> tok_embeddings_t;
     std::vector<float> final_norm;
     std::vector<LayerWeights> layers;
 };
@@ -62,6 +71,13 @@ public:
     // Full forward over n tokens from a reset cache; returns final logits.
     bool forward(const uint16_t* tokens, size_t n, float* logits);
 
+    // Batched, tile-parallel prefill (same math as forward, GEMM-based).
+    bool forward_prefill(const uint16_t* tokens, size_t n, float* logits);
+
+    // Persistent worker count for GEMM/attention (1 or 4 on this machine).
+    void set_threads(int n);
+    int threads() const { return pool_ ? pool_->size() : 1; }
+
     const ModelHeader& header() const { return w_.header; }
     const HybridKVCache& kv() const { return kv_; }
 
@@ -74,6 +90,7 @@ private:
 
     ModelWeights w_;
     HybridKVCache kv_;
+    std::unique_ptr<ThreadPool> pool_;
     std::vector<float> rope_cos_, rope_sin_;
 
     // Reusable scratch buffers (never part of the KV budget).
