@@ -59,4 +59,7 @@ GLA keeps the CSA2 per-pair sharing of `W_k`/`W_v` and shares the gates within t
 
 ## 5. Status
 
-The decision and reconciliation above are complete. The code changes (items 1–5) are **not yet implemented** in this working tree; the current engine still uses softmax attention on the global pairs. No speedup is claimed.
+Implemented and verified in the working tree. See `RESULTS.md` §10 for the
+measured gates and honest throughput numbers. Summary: all correctness and
+parity gates pass; Stage 2 is 2.54× the PyTorch baseline (gate ✅), Stage 1 is
+0.85× (gate ❌), so the GLA implementation is committed without a `v0.3.0` tag.

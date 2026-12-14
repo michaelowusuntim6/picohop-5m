@@ -20,8 +20,8 @@ This document specifies the exact mathematical operations, tensor shapes, attent
 
 ### Exact Parameter Verification
 
-**Trainable parameters: 4,954,240** (matches `model.bin` header checksum)  
-**Serialized parameter-equivalents: 4,955,776** (trainable + 1,536 fixed QK-Norm buffers)
+**Trainable parameters: 5,003,392** (4,954,240 base + 49,152 GLA gates; header `total_params` stays 4,954,240 for the base checksum)  
+**Serialized parameter-equivalents: 5,004,928** (trainable + 1,536 fixed QK-Norm buffers)
 
 - **Token Embeddings (Tied with LM Head)**: 4096 × 128 = **524,288**
 - **Even Layers** (l ∈ {0, 2, …, 22}, 12 layers):
@@ -39,9 +39,13 @@ This document specifies the exact mathematical operations, tensor shapes, attent
   - Subtotal: 12 × (32,768 + 147,456 + 256) = 12 × 180,480 = **2,165,760** trainable
   - Fixed buffer subtotal: 12 × 64 = **768** serialized-only
 - **Final RMSNorm** (final_norm, learnable): **128**
+- **GLA Gates** (version 2, six global Source layers 2,6,10,14,18,22; pair-shared with their Readers):
+  - W_alpha [32 × 128] + W_beta [32 × 128] per pair = 8,192
+  - 6 × 8,192 = **49,152**
 
-**Trainable total:** 524,288 + 2,264,064 + 2,165,760 + 128 = **4,954,240** ✓  
-**Serialized total:** 4,954,240 + 768 + 768 = **4,955,776** ✓
+**Base trainable total:** 524,288 + 2,264,064 + 2,165,760 + 128 = **4,954,240** ✓  
+**GLA-inclusive trainable total:** 4,954,240 + 49,152 = **5,003,392** (+0.992%, within the approved ±1%) ✓  
+**Serialized total:** 5,003,392 + 768 + 768 = **5,004,928** ✓
 
 ### QK-Norm Semantics
 
@@ -53,13 +57,13 @@ The 24 layers are grouped into 12 consecutive pairs p = ⌊l / 2⌋ ∈ {0, 1, �
 
 ### 2.1 CSA2 Source / Reader Routing
 
-Inspired by DeepSeek-V4.1-Flash's CSA2 layer sharing, only a subset of layers compute and store the global KV cache. The rest reuse it.
+Inspired by DeepSeek-V4.1-Flash's CSA2 layer sharing, only a subset of layers compute the global K/V. The rest reuse it. In version-2 files (`use_gla = 1`) the global pairs run the linear-time GLA recurrence and keep **no global KV cache**; the Source/Reader sharing below applies to the per-layer K/V tensors used by that recurrence. Version-1 files retain the cached softmax behaviour.
 
 **Source layers (6 total):** even layers inside each global pair:
 
 Source(l) is a Source layer for l ∈ {2, 6, 10, 14, 18, 22}
 
-These layers compute K_raw and V, apply k_norm + RoPE to produce two finalized keys, and store K_final^(2p), K_final^(2p+1), and V in slot p.
+These layers compute K_raw and V, apply k_norm + RoPE to produce two finalized keys, and (version 1) store K_final^(2p), K_final^(2p+1), and V in slot p. With GLA the keys/values stay unquantized in registers and drive the recurrence.
 
 **Reader layers (6 total):** odd layers inside each global pair:
 
@@ -71,8 +75,8 @@ Reader layers apply their own q_norm to queries, but they do **not** compute or 
 
 ### 2.2 Attention Span (global_layer_mask = 0x00CCCCCC)
 
-- **Global Pairs** (p ∈ {1, 3, 5, 7, 9, 11}; layers 2–3, 6–7, 10–11, 14–15, 18–19, 22–23): Attend over all causal positions j ∈ [0, t] up to T_max = 4096.
-- **Local SWA Pairs** (p ∈ {0, 2, 4, 6, 8, 10}; layers 0–1, 4–5, 8–9, 12–13, 16–17, 20–21): Attend only over causal positions j ∈ [max(0, t − 511), t].
+- **Global Pairs** (p ∈ {1, 3, 5, 7, 9, 11}; layers 2–3, 6–7, 10–11, 14–15, 18–19, 22–23): GLA recurrence over all causal positions j ∈ [0, t]. Compute and state are O(T · d_h²) instead of O(T²).
+- **Local SWA Pairs** (p ∈ {0, 2, 4, 6, 8, 10}; layers 0–1, 4–5, 8–9, 12–13, 16–17, 20–21): exact softmax attention over causal positions j ∈ [max(0, t − 511), t], unchanged.
 
 ## 3. Exact Forward Pass Order (Per Token t at Layer l)
 
@@ -86,7 +90,7 @@ x̂_t = RMSNorm(x_t, γ_attn^(l)) = x_t / √(mean(x_t²) + ε) ⊙ γ_attn^(l)
 
 - **Query projection** (all layers): Q_t = W_q^(l) · x̂_t ∈ ℝ^(4×32)
 - **Value projection**:
-  - If l is a **Source layer** (even layer in global pair) or **local even layer**: compute V_t = W_v^(l) · x̂_t ∈ ℝ^(1×32) and store in cache slot p = l / 2.
+  - If l is a **Source layer** (even layer in global pair) or **local even layer**: compute V_t = W_v^(l) · x̂_t ∈ ℝ^(1×32) and store in cache slot p = l / 2. With GLA (`use_gla = 1`), global pairs keep V unquantized and shared with the Reader instead of caching it.
   - If l is a **Reader layer** (odd layer in global pair): fetch V_t from Source slot p = (l − 1) / 2. **Do not compute V.**
 - **Raw key** (only computed on Source layers and local even layers): K_t^raw = W_k^(l) · x̂_t ∈ ℝ^(1×32).
 
@@ -104,15 +108,24 @@ Each global slot p owns **two finalized key streams**, K_final^(2p) and K_final^
 - **Cache write (FP8)**: Store K_final^(2p)_t, K_final^(2p+1)_t, and V_t in slot p using **FP8 E4M3** format (see §6). Per token per slot: **108 bytes** (3 vectors × (32 FP8 bytes + 4 FP32 scale bytes) = 108 bytes).
 - **Cache read**: Source layer 2p attends using its own K_final^(2p); Reader layer 2p + 1 attends using the cached K_final^(2p+1). Both read the shared V from slot p.
 
-**Caching policy rationale.** Storing both finalized keys costs 1.5× the memory of storing only K_raw, but eliminates per-step k_norm + RoPE recomputation. At 4K context, recomputation would add ≈100 MFLOP per decode step—comparable to the attention computation itself, and roughly 20 ms per step on Ivy Bridge. With FP8 quantization, the memory cost is 108 bytes/token/slot instead of 192 bytes/token/slot (FP16), a **44% reduction**.
+**Caching policy rationale.** Storing both finalized keys costs 1.5× the memory of storing only K_raw, but eliminates per-step k_norm + RoPE recomputation. At 4K context, recomputation would add ≈100 MFLOP per decode step—comparable to the attention computation itself, and roughly 20 ms per step on Ivy Bridge. With FP8 quantization, the memory cost is 108 bytes/token/slot instead of 192 bytes/token/slot (FP16), a **44% reduction**. **Version 2 with GLA skips this cache entirely**: the six global pairs keep a 32×32 recurrent state per layer (24 × 4 KB = 96 KB) and read the unquantized shared K/V directly.
 
-### Step 4: Causal Multi-Query Attention
+### Step 4: Causal Attention (global GLA / local softmax)
 
 Determine valid key range W(t, l):
 - **Global Source/Reader** (p ∈ {1, 3, 5, 7, 9, 11}): W(t, l) = {0, 1, …, t}
 - **Local SWA** (p ∈ {0, 2, 4, 6, 8, 10}): W(t, l) = {max(0, t − 511), …, t}
 
-For each query head h ∈ {0, 1, 2, 3} attending to the shared KV head:
+**Global pairs — GLA recurrence (version 2).** With x̂_t the pre-attention normed state of the pair's Source layer, and gate weights stored on the Source and shared with the Reader:
+
+α_t = σ(W_α · x̂_t) ∈ ℝ³² (forget gate)
+β_t = σ(W_β · x̂_t) ∈ ℝ³² (write gate)
+S_t = diag(α_t) · S_{t−1} + (β_t ⊙ K_final^(l)_t) · (V_t)^T ∈ ℝ³²ˣ³², S_{−1} = 0
+o_{t,h} = (Q̃_{t,h})^T · S_t ∈ ℝ³², for h ∈ {0, 1, 2, 3}
+
+The state S is maintained per layer (96 KB total for the 24 layers) and the layer costs O(T · d_h²) instead of O(T²). K_final^(l) and V are the pair-shared, unquantized Source tensors; K_final^(l) for the Reader uses the Reader's own k_norm and RoPE. The residual update is unchanged: x'_t = x_t + W_o^(l) · [o_{t,0} ‖ … ‖ o_{t,3}].
+
+**Local SWA pairs — softmax attention (unchanged).** For each query head h ∈ {0, 1, 2, 3} attending to the shared KV head:
 - s_{h,j} = ⟨Q̃_{t,h}, K_final^(l)_j⟩ / √32   for all j ∈ W(t, l)
 - α_{h,j} = softmax_{j∈W} (s_{h,j})
 - o_{t,h} = Σ_{j∈W} α_{h,j} · V_j
@@ -159,6 +172,8 @@ Each 32-dim key or value vector is stored as:
 
 ### 4.3 Total KV Cache
 
+Version 1 (softmax globals):
+
 | Component | Count | Tokens | Bytes/token | Total bytes |
 |---|---|---|---|---|
 | Global Source (FP8) | 6 slots | 4,096 | 108 | 2,654,208 |
@@ -168,6 +183,17 @@ Each 32-dim key or value vector is stored as:
 
 **Total = 3,244,032 bytes = 3.24 MB = 792 bytes/token amortized at 4K.**
 
+Version 2 with GLA (`use_gla = 1`) removes the global cache:
+
+| Component | Count | Tokens | Bytes/token | Total bytes |
+|---|---|---|---|---|
+| Global GLA state | 24 layers | — | 32×32×4 B | 98,304 |
+| Global Source/Reader KV | — | — | 0 | 0 |
+| Local SWA (FP16) | 6 slots | 512 | 192 | 589,824 |
+| **Total** | | | | **688,128** |
+
+**Total = 688,128 bytes ≈ 0.69 MB**, of which the reported KV allocation is 589,824 bytes (168 bytes/token amortized at 4K) plus the transient 96 KB recurrent state.
+
 ### 4.4 Optional Q8_0 for Local SWA
 
 If local SWA slots are also quantized to INT8 (Q8_0):
@@ -175,3 +201,4 @@ If local SWA slots are also quantized to INT8 (Q8_0):
 Each 32-dim vector = 32 × int8 + 1 × FP16 scale = 34 bytes; 3 vectors per slot = 102 bytes.
 Local: 6 × 512 × 102 = 313,344 bytes.
 **Total (Q8 local + FP8 global) = 2,654,208 + 313,344 = 2,967,552 bytes ≈ 2.97 MB (724 bytes/token).**
+With GLA the global term is zero: 313,344 + 98,304 = 411,648 bytes. Note that GLA itself keeps K/V in FP16/FP32 registers; `use_fp8_kv` affects only the legacy softmax path and the local SWA cache in version 2.

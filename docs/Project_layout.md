@@ -34,7 +34,7 @@ picohop-5m/
 │       └── infer.cpp           # CLI: interactive chat, greedy/top-p sampling & tok/s bench
 │
 ├── python/                     # Training, synthetic recall generation & weight export
-│   ├── config.py               # PicoHopConfig dataclass (single source of truth, asserts 4,954,240)
+│   ├── config.py               # PicoHopConfig dataclass (single source of truth, 4,954,240 base + 49,152 GLA gates)
 │   ├── model.py                # PyTorch model matching cpp/src/model.cpp bit-for-bit
 │   ├── losses.py               # Sampled Candidate Softmax + Count-Aware Embedding LR hook
 │   ├── dataset_loader.py       # Zero-copy numpy.memmap reader for .shard files

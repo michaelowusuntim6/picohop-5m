@@ -27,9 +27,10 @@ def _aligned(t: torch.Tensor, dtype: int) -> bytes:
 def export_weights(model: torch.nn.Module, path: str, dtype: int = 1,
                    use_fp8_kv: bool = True, cfg: PicoHopConfig = CONFIG) -> int:
     assert dtype in (0, 1)
+    version = 2 if cfg.use_gla else 1
     h = bytearray(HEADER_BYTES)
     fields = [
-        (0x00, "I", MAGIC), (0x04, "I", 1), (0x08, "I", dtype),
+        (0x00, "I", MAGIC), (0x04, "I", version), (0x08, "I", dtype),
         (0x0C, "I", cfg.vocab_size), (0x10, "I", cfg.d_model),
         (0x14, "I", cfg.n_layers), (0x18, "I", cfg.n_q_heads),
         (0x1C, "I", cfg.n_kv_heads), (0x20, "I", cfg.d_ff),
@@ -46,7 +47,10 @@ def export_weights(model: torch.nn.Module, path: str, dtype: int = 1,
         (0x48, int(cfg.use_q8_local_kv)), (0x4C, cfg.fp8_e4m3_max),
     ]:
         struct.pack_into("<I", h, offset, value)
+    # 0x50 stays the base trainable checksum (4,954,240). 0x58 flags the
+    # +49,152 pair-shared GLA gates and version 2 payload.
     struct.pack_into("<Q", h, 0x50, cfg.count_parameters())
+    struct.pack_into("<I", h, 0x58, int(cfg.use_gla))
 
     sd = model.state_dict()
     buf = bytearray(h)
@@ -63,6 +67,10 @@ def export_weights(model: torch.nn.Module, path: str, dtype: int = 1,
             buf += _aligned(sd[p + "wk"], dtype)
             buf += _aligned(sd[p + "wv"], dtype)
         buf += _aligned(sd[p + "wo"], dtype)
+        if cfg.use_gla and l % 4 == 2:
+            # Pair-shared gates on the global Source layer, read by its Reader.
+            buf += _aligned(sd[p + "w_alpha"], dtype)
+            buf += _aligned(sd[p + "w_beta"], dtype)
         buf += _aligned(sd[p + "ffn_norm"], 0)
         buf += _aligned(sd[p + "w_gate"], dtype)
         buf += _aligned(sd[p + "w_up"], dtype)
@@ -79,7 +87,9 @@ def read_model_bin(path: str, template=None, cfg: PicoHopConfig = CONFIG):
         data = f.read()
     if len(data) < 256 or struct.unpack_from("<I", data, 0)[0] != MAGIC:
         raise ValueError(f"{path}: bad model.bin magic")
+    version = struct.unpack_from("<I", data, 4)[0]
     dtype = struct.unpack_from("<I", data, 8)[0]
+    use_gla = bool(struct.unpack_from("<I", data, 0x58)[0]) if version >= 2 else False
     pos = 256
 
     def read(n: int, force_f32: bool = False) -> torch.Tensor:
@@ -104,6 +114,9 @@ def read_model_bin(path: str, template=None, cfg: PicoHopConfig = CONFIG):
             sd[p + "wk"] = read(cfg.head_dim * cfg.d_model)
             sd[p + "wv"] = read(cfg.head_dim * cfg.d_model)
         sd[p + "wo"] = read(cfg.d_model * cfg.d_model)
+        if use_gla and l % 4 == 2:
+            sd[p + "w_alpha"] = read(cfg.head_dim * cfg.d_model)
+            sd[p + "w_beta"] = read(cfg.head_dim * cfg.d_model)
         sd[p + "ffn_norm"] = read(cfg.d_model, True)
         sd[p + "w_gate"] = read(cfg.d_ff * cfg.d_model)
         sd[p + "w_up"] = read(cfg.d_ff * cfg.d_model)

@@ -37,6 +37,7 @@ struct ModelHeader {
     uint32_t use_q8_local_kv = 0;
     uint32_t fp8_e4m3_max = 0;
     uint64_t total_params = 0;
+    uint32_t use_gla = 0;  // 0x58: global pairs use GLA instead of softmax
 
     uint32_t head_dim() const { return n_q_heads ? d_model / n_q_heads : 0; }
 };
@@ -44,10 +45,15 @@ struct ModelHeader {
 struct LayerWeights {
     std::vector<float> attn_norm, q_norm, k_norm, ffn_norm;
     std::vector<float> wq, wk, wv, wo;
+    // GLA gates: present on the Source layer of each global pair and shared
+    // with its Reader (the pair shares K/V already, so it shares the gates).
+    std::vector<float> w_alpha, w_beta;
     std::vector<float> w_gate, w_up, w_down;
     // Transposed copies for row-major GEMM: out = X * W^T.
     std::vector<float> wq_t, wk_t, wv_t, wo_t, wgate_t, wup_t, wdown_t;
+    std::vector<float> walpha_t, wbeta_t;
     bool has_kv = false;
+    bool has_gla = false;  // owns w_alpha / w_beta (global Source layers)
 };
 
 struct ModelWeights {
@@ -99,6 +105,10 @@ private:
     // Reusable scratch buffers (never part of the KV budget).
     std::vector<float> x_, xn_, xf_, q_, kraw_, vraw_, ksrc_, krd_;
     std::vector<float> o_, xb_, gate_, up_, downin_, scores_, kvec_, vvec_, ybuf_;
+    std::vector<float> alpha_, beta_;
+    // GLA recurrent state: [n_layers, head_dim, head_dim]. Global layers only,
+    // but indexed by layer id for simplicity; reset() clears it.
+    std::vector<float> gla_state_;
 };
 
 }  // namespace picohop

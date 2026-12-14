@@ -1,7 +1,8 @@
 """PyTorch implementation of PicoHop-5M (bit-compatible with cpp/src/model.cpp).
 
-All arithmetic is float32. QK-Norm gains are fixed buffers (not trainable), so
-``sum(p.numel() for p in model.parameters()) == 4_954_240`` exactly.
+All arithmetic is float32. QK-Norm gains are fixed buffers (not trainable).
+The base model has 4,954,240 trainable parameters; the six global pairs add
+49,152 pair-shared GLA gate parameters, so ``sum(p.numel()) == 5,003,392``.
 """
 from __future__ import annotations
 
@@ -97,6 +98,9 @@ class PicoHopLayer(nn.Module):
         self.layer_idx = layer_idx
         self.has_kv = (layer_idx % 2 == 0)
         self.global_pair = ((layer_idx // 2) % 2 == 1)
+        # GLA gates live on the global Source (even) layer and are shared with
+        # its Reader, matching the C++ pair-shared layout.
+        self.has_gla = (layer_idx % 4 == 2)
 
         self.attn_norm = nn.Parameter(torch.ones(D))
         self.ffn_norm = nn.Parameter(torch.ones(D))
@@ -108,6 +112,9 @@ class PicoHopLayer(nn.Module):
         if self.has_kv:
             self.wk = nn.Parameter(torch.empty(hd, D))
             self.wv = nn.Parameter(torch.empty(hd, D))
+        if self.has_gla:
+            self.w_alpha = nn.Parameter(torch.empty(hd, D))
+            self.w_beta = nn.Parameter(torch.empty(hd, D))
         self.wo = nn.Parameter(torch.empty(D, Hq * hd))
         self.w_gate = nn.Parameter(torch.empty(F, D))
         self.w_up = nn.Parameter(torch.empty(F, D))
@@ -115,7 +122,10 @@ class PicoHopLayer(nn.Module):
 
     def init_weights(self, std: float) -> None:
         for name, p in self.named_parameters():
-            if name.endswith("_norm"):
+            if name in ("w_alpha", "w_beta"):
+                # sigmoid(0) = 0.5: neutral forget/write gates at init.
+                nn.init.zeros_(p)
+            elif name.endswith("_norm"):
                 nn.init.ones_(p)
             else:
                 nn.init.normal_(p, mean=0.0, std=std)
@@ -191,16 +201,44 @@ class PicoHopModel(nn.Module):
                 v_raw = xn @ layer.wv.t()
                 k0 = apply_rope(rmsnorm(k_raw, layer.k_norm, eps), cos, sin)
                 k1 = apply_rope(rmsnorm(k_raw, self.layers[l + 1].k_norm, eps), cos, sin)
-                # Only global Source slots use FP8; local SWA stays FP16.
-                kv_fp8 = use_fp8_kv and layer.global_pair
-                k0 = quantize_kv(k0, kv_fp8)
-                k1 = quantize_kv(k1, kv_fp8)
-                vq = quantize_kv(v_raw, kv_fp8)
+                if layer.global_pair and cfg.use_gla:
+                    # GLA keeps unquantized K/V (no KV cache on global pairs).
+                    vq = v_raw
+                else:
+                    # Only global Source slots use FP8; local SWA stays FP16.
+                    kv_fp8 = use_fp8_kv and layer.global_pair
+                    k0 = quantize_kv(k0, kv_fp8)
+                    k1 = quantize_kv(k1, kv_fp8)
+                    vq = quantize_kv(v_raw, kv_fp8)
                 slot = (l - 2) // 4 if layer.global_pair else l // 4
                 if layer.global_pair:
                     global_k0[slot], global_k1[slot], global_v[slot] = k0, k1, vq
                 else:
                     local_k0[slot], local_k1[slot], local_v[slot] = k0, k1, vq
+
+            if layer.global_pair and cfg.use_gla:
+                # Linear-time recurrence: S_t = diag(alpha) S_{t-1} + kbar v^T.
+                # K/V here are the unquantized pair-shared tensors, matching
+                # cpp/src/backward.cpp and the inference path.
+                slot = (l - 2) // 4 if layer.has_kv else (l - 3) // 4
+                K = global_k0[slot] if layer.has_kv else global_k1[slot]
+                V = global_v[slot]
+                gate_layer = layer if layer.has_kv else self.layers[l - 1]
+                gate_alpha = torch.sigmoid(xn @ gate_layer.w_alpha.t())
+                gate_beta = torch.sigmoid(xn @ gate_layer.w_beta.t())
+                state = torch.zeros(hd, hd, dtype=x.dtype, device=x.device)
+                outs = []
+                for t in range(T):
+                    state = gate_alpha[t].unsqueeze(1) * state + torch.outer(
+                        gate_beta[t] * K[t], V[t])
+                    outs.append(q[t] @ state)
+                o = torch.stack(outs, dim=0).reshape(T, N * hd)
+                x = x + o @ layer.wo.t()
+                xf = rmsnorm(x, layer.ffn_norm, eps)
+                down = (torch.nn.functional.silu(xf @ layer.w_gate.t())
+                        * (xf @ layer.w_up.t())) @ layer.w_down.t()
+                x = x + down
+                continue
 
             if layer.global_pair:
                 slot = (l - 2) // 4 if layer.has_kv else (l - 3) // 4
@@ -237,5 +275,5 @@ class PicoHopModel(nn.Module):
 def build_model(cfg: PicoHopConfig = CONFIG, std: float = 0.02) -> PicoHopModel:
     model = PicoHopModel(cfg)
     model.init_weights(std)
-    assert model.count_parameters() == 4_954_240
+    assert model.count_parameters() == cfg.count_serialized_parameters()
     return model

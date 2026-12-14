@@ -56,7 +56,11 @@ void write_model_bin(const std::string& path, const ModelWeights& W, bool tie) {
     std::vector<uint8_t> out(256, 0);
     auto u32 = [&](size_t off, uint32_t v) { std::memcpy(out.data() + off, &v, 4); };
     auto f32 = [&](size_t off, float v) { std::memcpy(out.data() + off, &v, 4); };
-    u32(0x00, 0x354D4C53u); u32(0x04, 1); u32(0x08, 0);  // dtype 0 = FP32
+    bool use_gla = false;
+    for (const auto& lw : W.layers) use_gla |= lw.has_gla;
+    // Version 2 carries the pair-shared GLA gates, so a checkpoint resumed
+    // through --init/--resume keeps the trained recurrence weights.
+    u32(0x00, 0x354D4C53u); u32(0x04, use_gla ? 2u : 1u); u32(0x08, 0);  // dtype 0 = FP32
     u32(0x0C, h.vocab_size); u32(0x10, h.d_model); u32(0x14, h.n_layers);
     u32(0x18, h.n_q_heads); u32(0x1C, h.n_kv_heads); u32(0x20, h.d_ff);
     u32(0x24, h.max_seq_len); u32(0x28, h.swa_window); u32(0x2C, h.kv_share_factor);
@@ -65,6 +69,7 @@ void write_model_bin(const std::string& path, const ModelWeights& W, bool tie) {
     u32(0x40, h.use_csa2); u32(0x44, h.use_fp8_kv); u32(0x48, h.use_q8_local_kv);
     u32(0x4C, h.fp8_e4m3_max);
     std::memcpy(out.data() + 0x50, &h.total_params, 8);
+    u32(0x58, use_gla ? 1u : 0u);
 
     auto put = [&](const std::vector<float>& t) {
         const size_t bytes = t.size() * 4;
@@ -77,7 +82,9 @@ void write_model_bin(const std::string& path, const ModelWeights& W, bool tie) {
     for (const auto& lw : W.layers) {
         put(lw.attn_norm); put(lw.q_norm); put(lw.k_norm); put(lw.wq);
         if (lw.has_kv) { put(lw.wk); put(lw.wv); }
-        put(lw.wo); put(lw.ffn_norm); put(lw.w_gate); put(lw.w_up); put(lw.w_down);
+        put(lw.wo);
+        if (lw.has_gla) { put(lw.w_alpha); put(lw.w_beta); }
+        put(lw.ffn_norm); put(lw.w_gate); put(lw.w_up); put(lw.w_down);
     }
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
@@ -166,6 +173,10 @@ int main(int argc, char** argv) {
             add(lw.wv.data(), g.wv.data(), lw.wv.size(), a.wd);
         }
         add(lw.wo.data(), g.wo.data(), lw.wo.size(), a.wd);
+        if (lw.has_gla) {
+            add(lw.w_alpha.data(), g.w_alpha.data(), lw.w_alpha.size(), a.wd);
+            add(lw.w_beta.data(), g.w_beta.data(), lw.w_beta.size(), a.wd);
+        }
         add(lw.ffn_norm.data(), g.ffn_norm.data(), lw.ffn_norm.size(), 0.0f);
         add(lw.w_gate.data(), g.w_gate.data(), lw.w_gate.size(), a.wd);
         add(lw.w_up.data(), g.w_up.data(), lw.w_up.size(), a.wd);

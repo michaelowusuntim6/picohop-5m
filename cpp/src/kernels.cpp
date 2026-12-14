@@ -104,6 +104,54 @@ void swiglu_backward(const float* gate, const float* up, const float* dh,
     }
 }
 
+namespace {
+
+// One recurrence step in place: S <- diag(alpha) S + (beta*k) v^T, then the
+// readout y[h] = S^T q[h]. Shared by training (state saved per step) and
+// inference (state carried across decode calls).
+inline void gla_step(const float* q, const float* k, const float* v,
+                     const float* alpha, const float* beta, int t, int Hq,
+                     int hd, float* state, float* y, float* kbar) {
+    // Decay: S = diag(alpha) S  (row scaling), AVX1 8 lanes at a time.
+    for (int i = 0; i < hd; ++i) {
+        const __m256 a = _mm256_set1_ps(alpha[static_cast<size_t>(t) * hd + i]);
+        float* row = state + static_cast<size_t>(i) * hd;
+        int j = 0;
+        for (; j + 8 <= hd; j += 8) {
+            _mm256_storeu_ps(row + j, _mm256_mul_ps(a, _mm256_loadu_ps(row + j)));
+        }
+        for (; j < hd; ++j) row[j] *= alpha[static_cast<size_t>(t) * hd + i];
+    }
+    // Rank-1 update: S += (beta * k) v^T
+    for (int i = 0; i < hd; ++i) {
+        kbar[static_cast<size_t>(i)] = beta[static_cast<size_t>(t) * hd + i] *
+                                       k[static_cast<size_t>(t) * hd + i];
+    }
+    for (int i = 0; i < hd; ++i) {
+        const __m256 kb = _mm256_set1_ps(kbar[static_cast<size_t>(i)]);
+        float* row = state + static_cast<size_t>(i) * hd;
+        int j = 0;
+        for (; j + 8 <= hd; j += 8) {
+            const __m256 vv = _mm256_loadu_ps(v + static_cast<size_t>(t) * hd + j);
+            _mm256_storeu_ps(row + j, _mm256_add_ps(_mm256_loadu_ps(row + j),
+                                                   _mm256_mul_ps(kb, vv)));
+        }
+        for (; j < hd; ++j) row[j] += kbar[static_cast<size_t>(i)] * v[static_cast<size_t>(t) * hd + j];
+    }
+    // Readout y_t[h] = S^T q_t[h]
+    for (int h = 0; h < Hq; ++h) {
+        const float* qh = q + (static_cast<size_t>(t) * Hq + h) * hd;
+        float* yh = y + (static_cast<size_t>(t) * Hq + h) * hd;
+        for (int j = 0; j < hd; ++j) {
+            float s = 0.0f;
+            for (int i = 0; i < hd; ++i) s += state[static_cast<size_t>(i) * hd + j] * qh[i];
+            yh[j] = s;
+        }
+    }
+}
+
+}  // namespace
+
 void gla_forward(const float* q, const float* k, const float* v,
                  const float* alpha, const float* beta, int S, int Hq, int hd,
                  float* y, float* states_prev) {
@@ -113,42 +161,16 @@ void gla_forward(const float* q, const float* k, const float* v,
     for (int t = 0; t < S; ++t) {
         float* prev = states_prev + static_cast<size_t>(t) * hd * hd;
         std::copy(state.begin(), state.end(), prev);
-        // Decay: S = diag(alpha) S  (row scaling), AVX1 8 lanes at a time.
-        for (int i = 0; i < hd; ++i) {
-            const __m256 a = _mm256_set1_ps(alpha[static_cast<size_t>(t) * hd + i]);
-            float* row = state.data() + static_cast<size_t>(i) * hd;
-            int j = 0;
-            for (; j + 8 <= hd; j += 8) {
-                _mm256_storeu_ps(row + j, _mm256_mul_ps(a, _mm256_loadu_ps(row + j)));
-            }
-            for (; j < hd; ++j) row[j] *= alpha[static_cast<size_t>(t) * hd + i];
-        }
-        // Rank-1 update: S += (beta * k) v^T
-        for (int i = 0; i < hd; ++i) {
-            kbar[static_cast<size_t>(i)] = beta[static_cast<size_t>(t) * hd + i] *
-                                           k[static_cast<size_t>(t) * hd + i];
-        }
-        for (int i = 0; i < hd; ++i) {
-            const __m256 kb = _mm256_set1_ps(kbar[static_cast<size_t>(i)]);
-            float* row = state.data() + static_cast<size_t>(i) * hd;
-            int j = 0;
-            for (; j + 8 <= hd; j += 8) {
-                const __m256 vv = _mm256_loadu_ps(v + static_cast<size_t>(t) * hd + j);
-                _mm256_storeu_ps(row + j, _mm256_add_ps(_mm256_loadu_ps(row + j),
-                                                       _mm256_mul_ps(kb, vv)));
-            }
-            for (; j < hd; ++j) row[j] += kbar[static_cast<size_t>(i)] * v[static_cast<size_t>(t) * hd + j];
-        }
-        // Readout y_t[h] = S^T q_t[h]
-        for (int h = 0; h < Hq; ++h) {
-            const float* qh = q + (static_cast<size_t>(t) * Hq + h) * hd;
-            float* yh = y + (static_cast<size_t>(t) * Hq + h) * hd;
-            for (int j = 0; j < hd; ++j) {
-                float s = 0.0f;
-                for (int i = 0; i < hd; ++i) s += state[static_cast<size_t>(i) * hd + j] * qh[i];
-                yh[j] = s;
-            }
-        }
+        gla_step(q, k, v, alpha, beta, t, Hq, hd, state.data(), y, kbar.data());
+    }
+}
+
+void gla_forward_state(const float* q, const float* k, const float* v,
+                       const float* alpha, const float* beta, int S, int Hq,
+                       int hd, float* state, float* y) {
+    std::vector<float> kbar(static_cast<size_t>(hd));
+    for (int t = 0; t < S; ++t) {
+        gla_step(q, k, v, alpha, beta, t, Hq, hd, state, y, kbar.data());
     }
 }
 

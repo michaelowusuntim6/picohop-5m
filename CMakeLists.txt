@@ -60,6 +60,9 @@ target_link_libraries(test_kernels PRIVATE picohop_core)
 add_executable(test_backward tests/test_backward.cpp)
 target_link_libraries(test_backward PRIVATE picohop_core)
 
+add_executable(test_gla_ref tests/gla_ref_double.cpp)
+target_link_libraries(test_gla_ref PRIVATE picohop_core)
+
 enable_testing()
 add_test(NAME tokenizer COMMAND test_tokenizer)
 add_test(NAME kv_cache COMMAND test_kv_cache)

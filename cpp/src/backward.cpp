@@ -160,6 +160,12 @@ void Trainer::refresh_transposed() {
         }
         transpose(lw.wo.data(), lw.wo_t.data(),
                   static_cast<int>(h.d_model), static_cast<int>(h.d_model));
+        if (lw.has_gla) {
+            transpose(lw.w_alpha.data(), lw.walpha_t.data(),
+                      static_cast<int>(h.head_dim()), static_cast<int>(h.d_model));
+            transpose(lw.w_beta.data(), lw.wbeta_t.data(),
+                      static_cast<int>(h.head_dim()), static_cast<int>(h.d_model));
+        }
         transpose(lw.w_gate.data(), lw.wgate_t.data(),
                   static_cast<int>(h.d_ff), static_cast<int>(h.d_model));
         transpose(lw.w_up.data(), lw.wup_t.data(),
@@ -178,6 +184,11 @@ void Trainer::zero_grads() {
         LayerGrad& g = grads_[l];
         LayerWeights& lw = w.layers[l];
         g.has_kv = lw.has_kv;
+        g.has_gla = lw.has_gla;
+        if (lw.has_gla) {
+            g.w_alpha.assign(lw.w_alpha.size(), 0.0f);
+            g.w_beta.assign(lw.w_beta.size(), 0.0f);
+        }
         g.attn_norm.assign(lw.attn_norm.size(), 0.0f);
         g.q_norm.assign(lw.q_norm.size(), 0.0f);
         g.k_norm.assign(lw.k_norm.size(), 0.0f);
@@ -255,8 +266,25 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
             (void)global_pair;
         }
 
-        // Attention with saved lse; no S x S matrix.
         a.o.assign(static_cast<size_t>(S) * HH, 0.0f);
+        if (global_pair && h.use_gla) {
+            // GLA on the global pairs: pair-shared sigmoid gates, per-layer
+            // 32x32 state. Local SWA pairs keep softmax below.
+            const LayerWeights& gl = even ? lw : W.layers[l - 1];
+            a.alpha.resize(static_cast<size_t>(S) * hd);
+            a.beta.resize(static_cast<size_t>(S) * hd);
+            gemm(a.alpha.data(), a.xn.data(), gl.walpha_t.data(), S, hd, D);
+            gemm(a.beta.data(), a.xn.data(), gl.wbeta_t.data(), S, hd, D);
+            for (size_t i = 0; i < a.alpha.size(); ++i) {
+                a.alpha[i] = 1.0f / (1.0f + std::exp(-a.alpha[i]));
+                a.beta[i] = 1.0f / (1.0f + std::exp(-a.beta[i]));
+            }
+            std::vector<float> state(static_cast<size_t>(hd) * hd, 0.0f);
+            gla_forward_state(a.qfinal.data(), a.kfinal.data(), a.v.data(),
+                              a.alpha.data(), a.beta.data(), S, Hq, hd,
+                              state.data(), a.o.data());
+        } else {
+        // Attention with saved lse; no S x S matrix.
         a.lse.resize(static_cast<size_t>(S) * Hq);
         // Training keeps K/V in plain float arrays: the FP8/FP16 KV cache is an
         // inference feature and quantization must not enter the gradient path.
@@ -295,6 +323,7 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
         };
         if (pool && S >= 128) pool->parallel_for(Hq, attend_range);
         else attend_range(0, Hq);
+        }  // end softmax branch
 
         a.x1.resize(x.size());
         gemm(a.x1.data(), a.o.data(), lw.wo_t.data(), S, D, HH);
@@ -386,6 +415,8 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
         LayerWeights& lw = W.layers[static_cast<size_t>(l)];
         LayerGrad& g = grads_[static_cast<size_t>(l)];
         Acts& a = acts_[static_cast<size_t>(l)];
+        const bool even = (l % 2 == 0);
+        const bool global_pair = ((l / 2) % 2 == 1);
         // FFN backward
         weight_grad(g.w_down.data(), dcur.data(), a.actv.data(), D, F, S, tmp);
         std::vector<float> dh(static_cast<size_t>(S) * F);
@@ -411,6 +442,44 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
         gemm(doatt.data(), dattn.data(), lw.wo.data(), S, HH, D);
 
         std::vector<float> dq(static_cast<size_t>(S) * HH, 0.0f);
+        std::vector<float> dkself(static_cast<size_t>(S) * hd, 0.0f);
+        std::vector<float> dvself(static_cast<size_t>(S) * hd, 0.0f);
+        std::vector<float> dga, dgb;  // GLA gate contributions to dxn
+        if (global_pair && h.use_gla) {
+            // Backward of the recurrence. S_{t-1} history is recomputed here
+            // instead of being stored for all 12 global layers (16 MB each at
+            // 4K context); the recurrence forward is only O(S*hd^2).
+            const LayerWeights& gl = even ? lw : W.layers[l - 1];
+            std::vector<float> states(static_cast<size_t>(S) * hd * hd);
+            std::vector<float> ytmp(static_cast<size_t>(S) * HH);
+            gla_forward(a.qfinal.data(), a.kfinal.data(), a.v.data(),
+                        a.alpha.data(), a.beta.data(), S, Hq, hd,
+                        ytmp.data(), states.data());
+            a.dalpha.assign(a.alpha.size(), 0.0f);
+            a.dbeta.assign(a.beta.size(), 0.0f);
+            gla_backward(a.qfinal.data(), a.kfinal.data(), a.v.data(),
+                         a.alpha.data(), a.beta.data(), doatt.data(),
+                         states.data(), S, Hq, hd, dq.data(), dkself.data(),
+                         dvself.data(), a.dalpha.data(), a.dbeta.data());
+            // Chain the sigmoid: d(pre-activation) = d(alpha) * alpha*(1-alpha).
+            for (size_t i = 0; i < a.alpha.size(); ++i) {
+                a.dalpha[i] *= a.alpha[i] * (1.0f - a.alpha[i]);
+                a.dbeta[i] *= a.beta[i] * (1.0f - a.beta[i]);
+            }
+            // Gates are pair-shared: both the Source (even) and Reader (odd)
+            // layer accumulate into the Source layer's gradient, so use a
+            // temporary and add (weight_grad overwrites its output).
+            LayerGrad& gg = grads_[static_cast<size_t>(even ? l : l - 1)];
+            std::vector<float> dWtmp(static_cast<size_t>(hd) * D);
+            weight_grad(dWtmp.data(), a.dalpha.data(), a.xn.data(), hd, D, S, tmp);
+            for (size_t i = 0; i < dWtmp.size(); ++i) gg.w_alpha[i] += dWtmp[i];
+            weight_grad(dWtmp.data(), a.dbeta.data(), a.xn.data(), hd, D, S, tmp);
+            for (size_t i = 0; i < dWtmp.size(); ++i) gg.w_beta[i] += dWtmp[i];
+            dga.resize(static_cast<size_t>(S) * D);
+            dgb.resize(static_cast<size_t>(S) * D);
+            gemm(dga.data(), a.dalpha.data(), gl.w_alpha.data(), S, D, hd);
+            gemm(dgb.data(), a.dbeta.data(), gl.w_beta.data(), S, D, hd);
+        } else {
         // Per-head dK/dV buffers avoid cross-thread races; reduced afterwards.
         std::vector<std::vector<float>> dk_head(static_cast<size_t>(Hq),
                                                std::vector<float>(static_cast<size_t>(S) * hd, 0.0f));
@@ -451,14 +520,13 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
         if (pool && S >= 128) pool->parallel_for(Hq, attend_bwd_range);
         else attend_bwd_range(0, Hq);
 
-        std::vector<float> dkself(static_cast<size_t>(S) * hd, 0.0f);
-        std::vector<float> dvself(static_cast<size_t>(S) * hd, 0.0f);
         for (int q = 0; q < Hq; ++q) {
             for (size_t i = 0; i < dkself.size(); ++i) {
                 dkself[i] += dk_head[static_cast<size_t>(q)][i];
                 dvself[i] += dv_head[static_cast<size_t>(q)][i];
             }
         }
+        }  // end softmax backward branch
 
         // Q: RoPE + QK-norm backward.
         std::vector<float> dqinv(static_cast<size_t>(S) * HH, 0.0f);
@@ -479,6 +547,9 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
 
         std::vector<float> dxn(static_cast<size_t>(S) * D);
         gemm(dxn.data(), dqraw.data(), lw.wq.data(), S, D, HH);
+        if (!dga.empty()) {
+            for (size_t i = 0; i < dxn.size(); ++i) dxn[i] += dga[i] + dgb[i];
+        }
         weight_grad(g.wq.data(), dqraw.data(), a.xn.data(), HH, D, S, tmp);
 
         // K/V gradients: reader contributions accumulate into the source.

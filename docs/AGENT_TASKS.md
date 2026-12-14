@@ -19,7 +19,7 @@ This document defines the exact implementation roadmap, verification gates, hard
 
 - **Languages Strictly Limited to Python and C++17**: No Rust, Go, JavaScript, or external C++ tensor frameworks (no LibTorch, Eigen, or OpenBLAS). C++ links only stdlib + `pthread`.
 
-- **Exact Parameter Budget**: `python/model.py` and `cpp/src/model.cpp` must match exactly **4,954,240** parameters.
+- **Exact Parameter Budget**: the base architecture is **4,954,240** parameters. Phase 11's pair-shared GLA gates add 49,152 (+0.992%, within the approved ±1%), for a verified total of **5,003,392**.
 
 - **Self-Healing Workflow**: After implementing each milestone, compile and execute its verification test immediately. Fix any build warning, segmentation fault, or numerical mismatch before advancing.
 
@@ -65,7 +65,7 @@ This document defines the exact implementation roadmap, verification gates, hard
 
 - **Files to Create**: `python/model.py`, `python/losses.py`, `python/dataset_loader.py`, `python/export_weights.py`, `tests/test_parity.py`.
 - **Requirements**:
-  - `python/model.py` implements the exact 24-layer architecture in PyTorch, verifying parameter count == 4,954,240.
+  - `python/model.py` implements the exact 24-layer architecture in PyTorch, verifying the 4,954,240-parameter base plus 49,152 GLA gates (5,003,392 total).
   - `python/losses.py` implements **Sampled Candidate Softmax** (≤96 candidates) and **Count-Aware Embedding LR Hook** (`1.0 / (1.0 + alpha * log1p(token_count))`, counts from `data/vocab_counts.npy`).
   - `python/dataset_loader.py` memory-maps `.shard` via `numpy.memmap` (zero-copy disk→RAM; batch assembly may copy once into tensors).
   - `python/export_weights.py` serializes checkpoint to 64-byte aligned `model.bin` (magic = "SLM5"), including FP8 scale metadata.

@@ -14,8 +14,9 @@ class Trainer {
 public:
     struct LayerGrad {
         std::vector<float> attn_norm, q_norm, k_norm, ffn_norm;
-        std::vector<float> wq, wk, wv, wo, w_gate, w_up, w_down;
+        std::vector<float> wq, wk, wv, wo, w_alpha, w_beta, w_gate, w_up, w_down;
         bool has_kv = false;
+        bool has_gla = false;
     };
 
     bool load(const std::string& path, int threads = 1);
@@ -52,6 +53,7 @@ private:
         std::vector<float> kraw, ksrc, krd, inv_ks, inv_kr;
         std::vector<float> kfinal, kpair, v;
         std::vector<float> o, lse, x1, xf, inv_ffn, gate, up, actv, down, y, inv_final;
+        std::vector<float> alpha, beta, dalpha, dbeta;  // GLA global pairs
         std::vector<float> dk_pair_accum, dv_pair_accum;
     };
 

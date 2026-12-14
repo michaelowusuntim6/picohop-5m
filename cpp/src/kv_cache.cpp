@@ -14,18 +14,21 @@ HybridKVCache::HybridKVCache(const Config& cfg) : cfg_(cfg) {
     const size_t g_stride = 3 * global_vec_bytes_;
     const size_t l_stride = 3 * FP16_VEC_BYTES;
 
-    global_.resize(cfg_.n_global_slots);
+    global_.resize(cfg_.use_gla ? 0 : cfg_.n_global_slots);
     for (auto& s : global_) s.assign(static_cast<size_t>(cfg_.max_seq_len) * g_stride, 0);
 
     local_.resize(cfg_.n_local_slots);
     for (auto& s : local_) s.assign(static_cast<size_t>(cfg_.swa_window) * l_stride, 0);
 
-    global_bytes_ = static_cast<size_t>(cfg_.n_global_slots) * cfg_.max_seq_len * g_stride;
+    global_bytes_ = global_.empty()
+        ? 0
+        : static_cast<size_t>(cfg_.n_global_slots) * cfg_.max_seq_len * g_stride;
     local_bytes_ = static_cast<size_t>(cfg_.n_local_slots) * cfg_.swa_window * l_stride;
 }
 
 void HybridKVCache::write_global(uint32_t t, uint32_t slot,
                                  const float* k_source, const float* k_reader, const float* v) {
+    if (global_.empty()) return;  // GLA mode: global pairs have no KV cache.
     uint8_t* base = global_[slot].data() + static_cast<size_t>(t) * 3 * global_vec_bytes_;
     const float* vecs[3] = {k_source, k_reader, v};
     for (uint32_t w = 0; w < 3; ++w) {
@@ -40,6 +43,7 @@ void HybridKVCache::write_global(uint32_t t, uint32_t slot,
 }
 
 void HybridKVCache::read_global(uint32_t t, uint32_t slot, uint32_t which, float* out) const {
+    if (global_.empty()) return;  // GLA mode: callers use the recurrence state.
     const uint8_t* base = global_[slot].data() + static_cast<size_t>(t) * 3 * global_vec_bytes_;
     const uint8_t* src = base + which * global_vec_bytes_;
     if (cfg_.use_fp8_kv) {

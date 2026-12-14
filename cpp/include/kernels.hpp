@@ -28,6 +28,13 @@ void gla_backward(const float* q, const float* k, const float* v,
                   const float* states_prev, int S, int Hq, int hd,
                   float* dq, float* dk, float* dv, float* dalpha, float* dbeta);
 
+// Inference variant: carries `state` (hd*hd floats) across calls and does not
+// save the per-step history. S=1 is a single decode step; S>1 is a fresh
+// prefill from the caller-reset state.
+void gla_forward_state(const float* q, const float* k, const float* v,
+                       const float* alpha, const float* beta, int S, int Hq,
+                       int hd, float* state, float* y);
+
 // Numerically stable fused softmax + cross-entropy: returns -log p[target].
 float softmax_ce(const float* logits, int n, int target);
 

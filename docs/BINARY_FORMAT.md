@@ -8,7 +8,7 @@ All binary artifacts shared between the Python training pipeline and the C++17 i
 - **Alignment**: All data payloads start at a byte offset divisible by 64 (offset % 64 == 0). Unused header/padding bytes must be zero-filled (0x00).
 - **String Encoding**: UTF-8 without null terminators inside binary tables; explicit uint16_t or uint32_t byte lengths precede every string.
 - **Weight Precision**: Model weights are exported in IEEE 754 float32 (dtype = 0) or IEEE 754 float16 (dtype = 1). All RMSNorm weights (attn_norm, ffn_norm, q_norm, k_norm, final_norm) are always stored in float32 regardless of global weight precision.
-- **KV Cache Precision**: Global Source slots use **FP8 E4M3** (1 byte/element + FP32 scale per (token, head)). Local SWA slots use **FP16** by default, or **INT8 (Q8_0)** when optional local quantization is enabled.
+- **KV Cache Precision**: Global Source slots use **FP8 E4M3** (1 byte/element + FP32 scale per (token, head)). Local SWA slots use **FP16** by default, or **INT8 (Q8_0)** when optional local quantization is enabled. In version-2 `use_gla = 1` files the six global pairs keep an O(head_dim²) recurrent state instead of a KV cache, so the global allocation is skipped entirely and only the six local SWA ring slots remain (589,824 bytes at 4K context).
 
 ## 2. Model Weights File (model.bin)
 
@@ -17,7 +17,7 @@ All binary artifacts shared between the Python training pipeline and the C++17 i
 | Offset | Size | C++ Type | Field Name | Expected Value / Description |
 |---|---|---|---|---|
 | 0x00 | 4 | uint32_t | magic | 0x354D4C53 ("SLM5" in ASCII) |
-| 0x04 | 4 | uint32_t | version | 1 |
+| 0x04 | 4 | uint32_t | version | 2 (1 = legacy softmax globals) |
 | 0x08 | 4 | uint32_t | dtype | 0 = float32, 1 = float16 (for non-norm matrices) |
 | 0x0C | 4 | uint32_t | vocab_size | 4096 |
 | 0x10 | 4 | uint32_t | d_model | 128 |
@@ -36,8 +36,9 @@ All binary artifacts shared between the Python training pipeline and the C++17 i
 | 0x44 | 4 | uint32_t | use_fp8_kv | 1 (global Source KV in FP8 E4M3) |
 | 0x48 | 4 | uint32_t | use_q8_local_kv | 0 (1 = quantize local SWA to INT8) |
 | 0x4C | 4 | uint32_t | fp8_e4m3_max | 448 (max finite E4M3 code) |
-| 0x50 | 8 | uint64_t | total_params | 4954240 |
-| 0x58 | 168 | uint8_t[168] | reserved | Zero-padded to byte 256 (0x100) |
+| 0x50 | 8 | uint64_t | total_params | 4954240 (base trainable count; GLA gates add 49152) |
+| 0x58 | 4 | uint32_t | use_gla | 1 = GLA recurrence on the six global pairs (version 2+) |
+| 0x5C | 164 | uint8_t[164] | reserved | Zero-padded to byte 256 (0x100) |
 
 ### B. Contiguous Tensor Payload (Byte 0x100 Onward)
 
@@ -57,12 +58,16 @@ Tensors are written in row-major (C-contiguous) order. Each individual tensor is
      - `wv`: [n_kv_heads * head_dim, d_model] (32 × 128, dtype)
      - (When layer_idx is a Reader layer, `wk` and `wv` are omitted entirely.)
    - `wo`: [d_model, n_q_heads * head_dim] (128 × 128, dtype)
+   - **Conditional GLA Gates** (version 2, `use_gla = 1`, and `layer_idx % 4 == 2`, i.e. the six global Source layers 2,6,10,14,18,22):
+     - `w_alpha`: [head_dim, d_model] (32 × 128, dtype) — forget gate
+     - `w_beta`: [head_dim, d_model] (32 × 128, dtype) — write gate
+     - The Reader of each pair (`layer_idx % 4 == 3`) reuses these weights; no gate tensors are serialized for it.
    - `ffn_norm`: [d_model] (128, always float32)
    - `w_gate` (w1): [d_ff, d_model] (384 × 128, dtype)
    - `w_up` (w3): [d_ff, d_model] (384 × 128, dtype)
    - `w_down` (w2): [d_model, d_ff] (128 × 384, dtype)
 
-> **Note on QK-Norm serialization:** `q_norm` and `k_norm` are serialized as float32 tensors of length 32 per layer, initialized to all 1.0. They are stored in `model.bin` for forward-compatibility but are **excluded from the trainable-parameter count**. The header checksum `total_params = 4954240` counts only trainable parameters; the full serialized parameter-equivalent count is 4,955,776 (trainable + 1,536 QK-Norm buffers).
+> **Note on QK-Norm serialization:** `q_norm` and `k_norm` are serialized as float32 tensors of length 32 per layer, initialized to all 1.0. They are stored in `model.bin` for forward-compatibility but are **excluded from the trainable-parameter count**. The header checksum `total_params = 4954240` counts only base trainable parameters; version-2 files add 49,152 pair-shared GLA gate parameters for a trainable total of **5,003,392** (the 1,536 QK-Norm buffers are serialized but not trained). Files with version 1 load through the legacy softmax path and read no gate tensors.
 
 ### C. FP8 KV Scale Layout (Runtime, Not in model.bin)
 

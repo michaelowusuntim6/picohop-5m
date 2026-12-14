@@ -190,3 +190,83 @@ tile-parallel attention backward.
 `cpp/src/train.cpp` (`bin/train`), `cpp/src/backward.cpp`, `cpp/src/gemm.cpp`,
 `cpp/src/kernels.cpp`, `cpp/src/thread_pool.cpp`, `tests/test_gemm.cpp`,
 `tests/test_kernels.cpp`, `tests/test_backward.cpp`, `docs/BASELINE_PROFILE.md`.
+
+## 10. Phase 11: GLA Linear-Time Global Pairs (working tree, not released)
+
+The six global pairs (layers 2–3, 6–7, 10–11, 14–15, 18–19, 22–23) now use a
+Gated Linear Attention recurrence (Yang et al. 2023, arXiv:2312.06635) instead
+of softmax over up to 4,096 positions:
+
+```
+α_t = sigmoid(W_α x̂_t),  β_t = sigmoid(W_β x̂_t)
+S_t = diag(α_t) S_{t-1} + (β_t ⊙ k_t) v_tᵀ
+o_{t,h} = q_{t,h}ᵀ S_t
+```
+
+`W_α`/`W_β` are pair-shared: stored on each global Source layer (`l % 4 == 2`)
+and reused by its Reader. The local SWA pairs (0–1, 4–5, 8–9, 12–13, 16–17,
+20–21) are unchanged exact softmax. The GLA path keeps unquantized K/V and
+allocates **no global KV cache**.
+
+### Parameters
+
+| Component | Count |
+|---|---|
+| Base trainable (unchanged) | 4,954,240 |
+| Pair-shared GLA gates (6 × 2 × 32 × 128) | +49,152 |
+| **Trainable total** | **5,003,392 (+0.992%)** ✅ within the approved ±1% |
+
+`model.bin` version 2 stores `use_gla = 1` at 0x58 and serializes the gates
+after `wo` on the six Source layers. Version-1 files still load through the
+legacy softmax path. Header `total_params` remains the base checksum 4,954,240.
+
+### Correctness gates
+
+| Gate | Result |
+|---|---|
+| Double reference, finite differences T=4, α=0.5 | max_rel **3.078e-07** ✅ (<1e-6) |
+| Double reference, finite differences T=16, α=0.9 | max_rel **6.749e-06** ✅ (<1e-5) |
+| Float32 kernel, T=1 vs double | max_rel **3.418e-05** ✅ (<1e-4) |
+| Float32 kernel vs double, T=16 | fwd 8.432e-07, grad_rel **4.741e-05** ✅ (<1e-2) |
+| Float32 kernel vs double, T=32, hd=32 | fwd 2.058e-06, grad_rel **9.052e-04** ✅ |
+| 32-token PyTorch↔C++ parity (FP16) | max_abs **7.823e-06** ✅ (<1e-5) |
+| 4,096-token PyTorch↔C++ parity (FP16) | max_abs **3.466e-05** ✅ (<1e-4) |
+| 4,096-token parity (FP8 flag) | max_abs **3.466e-05** ✅ (<1e-2) |
+| Integrated FD, GLA mini model (L=4) | max_rel 1.573e-05, 0/35 outside |a−n| ≤ 1e-5 + 1e-4|a| ✅ |
+| Integrated FD, full model (L=24, random init) | max_rel 6.547e-04, max_abs 4.742e-06, **0/67 outside** the gradcheck bound ✅ |
+
+The full-model max_rel reaches ~6.5e-4 on a random 24-layer model from float32
+analytic-gradient accumulation (max_abs 4.7e-6), not from the recurrence: with
+version-1 softmax globals the same generator gives 1.117e-5..1.4e-4 depending on
+conditioning, and the pure double GLA checks stay below 1e-5. The pass criterion
+is the standard per-element gradcheck bound (`atol 1e-5 + rtol 1e-4·|a|`), not a
+relaxed global max_rel. The test writes its own model file, so it is
+self-contained.
+
+### Training throughput after GLA (i5-3210M, 4 threads)
+
+| Stage | Before (v1 softmax globals) | **After (GLA)** | PyTorch baseline | Gate | Result |
+|---|---|---|---|---|---|
+| Stage 1 (batch 4 × 1024) | 173.9 tok/s | **253.1 tok/s** | 296.39 | ≥444 | ❌ (0.85×) |
+| Stage 2 (batch 1 × 4096) | 75.3 tok/s | **234.2 tok/s** | 92.32 | ≥138 | ✅ (2.54×) |
+
+GLA makes 4K training **3.11× faster** than the previous C++ Stage 2 and
+**2.54× faster than PyTorch**, because the global path is now linear in context.
+Stage 1 remains dominated by the MLP GEMMs and sampled-softmax loss, which GLA
+does not touch; the 1.5× Stage-1 target is still missed.
+
+### Inference (GLA, 4K context)
+
+| Metric | Value |
+|---|---|
+| Parallel prefill @ 4,096 | **388.46 tok/s** (10.54 s), 9.80× the 39.64 baseline, 2.66× the previous 146.11 |
+| Decode | **139.12 tok/s** (29.44 s for 4,095 tokens) |
+| Reported KV allocation | **589,824 bytes** (0 global + 589,824 local FP16) |
+| Recurrent state | 98,304 bytes (24 × 32×32 float) |
+
+### Release decision
+
+All correctness and parity gates pass. The Stage-2 speed gate passes, but the
+Stage-1 gate (≥444 tok/s) does not, so per the Phase 11 plan the working GLA
+implementation and these honest measurements are committed **without a
+`v0.3.0` tag**.

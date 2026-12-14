@@ -21,6 +21,9 @@ public:
         uint32_t n_global_slots = 6;
         uint32_t n_local_slots = 6;
         bool use_fp8_kv = true;
+        // GLA global pairs keep a recurrent state instead of a KV cache, so
+        // skip the 6 x 4096 x 3 x 32-byte global allocation entirely.
+        bool use_gla = false;
     };
 
     enum Which : uint32_t { K_SOURCE = 0, K_READER = 1, VALUE = 2 };

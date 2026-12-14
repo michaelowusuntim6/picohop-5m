@@ -129,8 +129,11 @@ bool Model::load(const std::string& path) {
     h.use_q8_local_kv = rd_u32(data.data() + 0x48);
     h.fp8_e4m3_max = rd_u32(data.data() + 0x4C);
     h.total_params = rd_u64(data.data() + 0x50);
+    h.use_gla = rd_u32(data.data() + 0x58);
 
-    if (h.magic != 0x354D4C53u || h.version != 1) return false;  // "SLM5"
+    // Version 1 files predate GLA and keep the global softmax path.
+    if (h.version == 1) h.use_gla = 0;
+    if (h.magic != 0x354D4C53u || (h.version != 1 && h.version != 2)) return false;
     if (h.dtype > 1 || h.vocab_size == 0 || h.d_model == 0 || h.n_layers == 0) return false;
     if (h.n_q_heads == 0 || h.n_kv_heads != 1 || h.d_ff == 0) return false;
     if (h.max_seq_len == 0 || h.swa_window == 0) return false;
@@ -153,6 +156,12 @@ bool Model::load(const std::string& path) {
             r.read(h.head_dim() * h.d_model, false, lw.wv);
         }
         r.read(h.d_model * h.d_model, false, lw.wo);
+        lw.has_gla = (h.use_gla != 0 && (l % 4 == 2));
+        if (lw.has_gla) {
+            // Pair-shared gates, serialized on the global Source layer only.
+            r.read(h.head_dim() * h.d_model, false, lw.w_alpha);
+            r.read(h.head_dim() * h.d_model, false, lw.w_beta);
+        }
         r.read(h.d_model, true, lw.ffn_norm);
         r.read(h.d_ff * h.d_model, false, lw.w_gate);
         r.read(h.d_ff * h.d_model, false, lw.w_up);
@@ -169,6 +178,10 @@ bool Model::load(const std::string& path) {
             transpose_into(lw.wv, lw.wv_t, h.head_dim(), h.d_model);
         }
         transpose_into(lw.wo, lw.wo_t, h.d_model, h.d_model);
+        if (lw.has_gla) {
+            transpose_into(lw.w_alpha, lw.walpha_t, h.head_dim(), h.d_model);
+            transpose_into(lw.w_beta, lw.wbeta_t, h.head_dim(), h.d_model);
+        }
         transpose_into(lw.w_gate, lw.wgate_t, h.d_ff, h.d_model);
         transpose_into(lw.w_up, lw.wup_t, h.d_ff, h.d_model);
         transpose_into(lw.w_down, lw.wdown_t, h.d_model, h.d_ff);
@@ -179,6 +192,7 @@ bool Model::load(const std::string& path) {
     kcfg.max_seq_len = h.max_seq_len;
     kcfg.swa_window = h.swa_window;
     kcfg.use_fp8_kv = h.use_fp8_kv != 0;
+    kcfg.use_gla = h.use_gla != 0;
     kv_ = HybridKVCache(kcfg);
 
     const uint32_t D = h.d_model;
@@ -191,6 +205,8 @@ bool Model::load(const std::string& path) {
     scores_.assign(H * h.max_seq_len, 0.0f);
     kvec_.assign(h.head_dim(), 0.0f); vvec_.assign(h.head_dim(), 0.0f);
     ybuf_.assign(D, 0.0f);
+    alpha_.assign(h.head_dim(), 0.0f); beta_.assign(h.head_dim(), 0.0f);
+    gla_state_.assign(static_cast<size_t>(h.n_layers) * h.head_dim() * h.head_dim(), 0.0f);
 
     build_rope_tables();
     reset();
@@ -228,6 +244,7 @@ void Model::build_rope_tables() {
 
 void Model::reset() {
     std::fill(x_.begin(), x_.end(), 0.0f);
+    std::fill(gla_state_.begin(), gla_state_.end(), 0.0f);
     // The KV cache has no explicit counter; callers drive absolute positions.
 }
 
@@ -312,8 +329,11 @@ bool Model::step(uint16_t token, uint32_t pos, float* logits) {
             apply_rope(krd_.data(), pos);
             mark(1);
             if (global_pair) {
-                kv_.write_global(pos, kv_.global_slot_for_layer(l),
-                                 ksrc_.data(), krd_.data(), vraw_.data());
+                // Global pairs use the recurrent state, not the KV cache.
+                if (!h.use_gla) {
+                    kv_.write_global(pos, kv_.global_slot_for_layer(l),
+                                     ksrc_.data(), krd_.data(), vraw_.data());
+                }
             } else {
                 kv_.write_local(pos, kv_.local_slot_for_layer(l),
                                 ksrc_.data(), krd_.data(), vraw_.data());
@@ -329,6 +349,23 @@ bool Model::step(uint16_t token, uint32_t pos, float* logits) {
             slot = kv_.local_slot_for_layer(l);
             which = even ? HybridKVCache::K_SOURCE : HybridKVCache::K_READER;
         }
+
+        if (global_pair && h.use_gla) {
+            // Step 4 (GLA): S <- diag(alpha) S + (beta*k) v^T; o = S^T q.
+            const LayerWeights& gl = even ? lw : w_.layers[l - 1];
+            matvec(gl.w_alpha.data(), hd, D, xn_.data(), alpha_.data());
+            matvec(gl.w_beta.data(), hd, D, xn_.data(), beta_.data());
+            for (uint32_t i = 0; i < hd; ++i) {
+                alpha_[i] = 1.0f / (1.0f + std::exp(-alpha_[i]));
+                beta_[i] = 1.0f / (1.0f + std::exp(-beta_[i]));
+            }
+            const float* kk = even ? ksrc_.data() : krd_.data();
+            float* st = gla_state_.data() + static_cast<size_t>(l) * hd * hd;
+            gla_forward_state(q_.data(), kk, vraw_.data(), alpha_.data(),
+                              beta_.data(), 1, static_cast<int>(h.n_q_heads),
+                              static_cast<int>(hd), st, o_.data());
+            mark(2);
+        } else {
 
         // Step 4: causal MQA. K is read once per position and shared by heads.
         const uint32_t lo = global_pair ? 0u : (pos >= h.swa_window - 1 ? pos - (h.swa_window - 1) : 0u);
@@ -367,6 +404,7 @@ bool Model::step(uint16_t token, uint32_t pos, float* logits) {
             }
         }
         mark(2);  // attention (QK dot + softmax + AV)
+        }  // end softmax branch (local SWA, or legacy v1 global)
         matvec(lw.wo.data(), D, H, o_.data(), xb_.data());
         for (uint32_t i = 0; i < D; ++i) x_[i] += xb_[i];
         mark(3);
@@ -416,6 +454,7 @@ bool Model::forward_prefill(const uint16_t* tokens, size_t n, float* logits) {
     std::vector<float> xf(static_cast<size_t>(N) * D);
     std::vector<float> gate(static_cast<size_t>(N) * F), up(static_cast<size_t>(N) * F);
     std::vector<float> act(static_cast<size_t>(N) * F), down(static_cast<size_t>(N) * D);
+    std::vector<float> galpha, gbeta;
 
     for (int t = 0; t < N; ++t) {
         if (tokens[t] >= h.vocab_size) return false;
@@ -462,10 +501,12 @@ bool Model::forward_prefill(const uint16_t* tokens, size_t n, float* logits) {
                             krd.data() + static_cast<size_t>(t) * hd, hd);
                     apply_rope(krd.data() + static_cast<size_t>(t) * hd, static_cast<uint32_t>(t));
                     if (global_pair) {
-                        kv_.write_global(static_cast<uint32_t>(t), kv_.global_slot_for_layer(l),
-                                         ksrc.data() + static_cast<size_t>(t) * hd,
-                                         krd.data() + static_cast<size_t>(t) * hd,
-                                         vv.data() + static_cast<size_t>(t) * hd);
+                        if (!h.use_gla) {
+                            kv_.write_global(static_cast<uint32_t>(t), kv_.global_slot_for_layer(l),
+                                             ksrc.data() + static_cast<size_t>(t) * hd,
+                                             krd.data() + static_cast<size_t>(t) * hd,
+                                             vv.data() + static_cast<size_t>(t) * hd);
+                        }
                     } else {
                         kv_.write_local(static_cast<uint32_t>(t), kv_.local_slot_for_layer(l),
                                         ksrc.data() + static_cast<size_t>(t) * hd,
@@ -487,6 +528,23 @@ bool Model::forward_prefill(const uint16_t* tokens, size_t n, float* logits) {
             which = even ? HybridKVCache::K_SOURCE : HybridKVCache::K_READER;
         }
 
+        if (global_pair && h.use_gla) {
+            // GLA prefill: gate projections are two batched GEMMs, then one
+            // sequential pass carries the 32x32 state across the sequence.
+            const LayerWeights& gl = even ? lw : w_.layers[l - 1];
+            galpha.resize(static_cast<size_t>(N) * hd);
+            gbeta.resize(static_cast<size_t>(N) * hd);
+            gemm(galpha.data(), xn.data(), gl.walpha_t.data(), N, hd, D);
+            gemm(gbeta.data(), xn.data(), gl.wbeta_t.data(), N, hd, D);
+            for (size_t i = 0; i < galpha.size(); ++i) {
+                galpha[i] = 1.0f / (1.0f + std::exp(-galpha[i]));
+                gbeta[i] = 1.0f / (1.0f + std::exp(-gbeta[i]));
+            }
+            const float* kk = even ? ksrc.data() : krd.data();
+            float* st = gla_state_.data() + static_cast<size_t>(l) * hd * hd;
+            gla_forward_state(q.data(), kk, vv.data(), galpha.data(),
+                              gbeta.data(), N, Hq, hd, st, o.data());
+        } else {
         // CPU flash-attention variant: 32-query tiles, no S x S score matrix.
         constexpr int QT = 32;
         const int tiles = (N + QT - 1) / QT;
@@ -558,6 +616,7 @@ bool Model::forward_prefill(const uint16_t* tokens, size_t n, float* logits) {
             }
         };
         if (pool_ && tiles >= 2) pool_->parallel_for(tiles, attend); else attend(0, tiles);
+        }  // end softmax branch
 
         gemm(xb.data(), o.data(), lw.wo_t.data(), N, D, HH);
         for (size_t i = 0; i < x.size(); ++i) x[i] += xb[i];
