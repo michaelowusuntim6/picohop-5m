@@ -1,6 +1,6 @@
 # PicoHop-5M: Ultra-Deep Hybrid SLM (4K Context & Multi-Step Recall)
 
-A 4.95M-parameter dense Small Language Model (SLM) designed for multi-step reasoning, exact long-context recall (4,096 tokens), and low memory overhead on standard consumer CPUs. By combining a 24-layer narrow transformer with **CSA2-inspired layer sharing**, **FP8 KV cache quantization**, **hybrid sliding-window/global attention**, and CPU-native systems optimizations (trie tokenization, mmap streaming, sampled softmax, and frequency-scaled embedding updates), the model achieves a per-token KV cache footprint of **927 bytes/token** while keeping training and inference lightweight without requiring a GPU.
+A 4.95M-parameter dense Small Language Model (SLM) designed for multi-step reasoning, exact long-context recall (4,096 tokens), and low memory overhead on standard consumer CPUs. By combining a 24-layer narrow transformer with **CSA2-inspired layer sharing**, **FP8 KV cache quantization**, **hybrid sliding-window/global attention**, and CPU-native systems optimizations (trie tokenization, mmap streaming, sampled softmax, and frequency-scaled embedding updates), the model achieves a per-token KV cache footprint of **792 bytes/token** while keeping training and inference lightweight without requiring a GPU.
 
 ## 1. Architecture Specifications
 
