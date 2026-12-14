@@ -34,6 +34,13 @@ int main() {
     check_eq(kv.total_bytes(), 3'244'032, "total KV = 3,244,032 bytes");
     check_eq(kv.reader_global_bytes(), 0, "Reader global KV allocation = 0 bytes");
 
+    // Flag routing: disabling FP8 for global slots yields the FP16 baseline.
+    HybridKVCache::Config fp16_cfg;
+    fp16_cfg.use_fp8_kv = false;
+    HybridKVCache kv_fp16(fp16_cfg);
+    check_eq(kv_fp16.global_bytes(), 4'718'592, "use_fp8_kv=0 -> 4,718,592 global bytes");
+    check_eq(kv_fp16.local_bytes(), 589'824, "local SWA unaffected by FP8 flag");
+
     // ---- CSA2 slot routing ---------------------------------------------
     const uint32_t sources[6] = {2, 6, 10, 14, 18, 22};
     const uint32_t readers[6] = {3, 7, 11, 15, 19, 23};
