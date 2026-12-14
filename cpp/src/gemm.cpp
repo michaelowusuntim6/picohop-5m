@@ -116,12 +116,20 @@ void gemm(float* C, const float* A, const float* B,
                     Bp[k * nrp + j] = B[static_cast<size_t>(pc + k) * N + (jc + j)];
                 }
             }
+            // Shrink the row block when the pool is available so that small-M
+            // GEMMs (e.g. 128-row weight gradients) still split across threads.
+            int bs = MC;
+            if (g_pool) {
+                const int want = g_pool->size();
+                while ((M + bs - 1) / bs < want && bs > 2 * MR) bs = (bs + 1) / 2;
+            }
+            const int blocks = (M + bs - 1) / bs;
             auto do_ic = [&](int b_begin, int b_end) {
                 thread_local float tmp[MR * NR];
                 thread_local std::vector<float> Ap(static_cast<size_t>(MC) * KC);
                 for (int b = b_begin; b < b_end; ++b) {
-                    const int ic = b * MC;
-                    const int ib = std::min(MC, M - ic);
+                    const int ic = b * bs;
+                    const int ib = std::min(bs, M - ic);
                     // Pack A block: contiguous rows of length kb (k-major within row).
                     for (int i = 0; i < ib; ++i) {
                         std::memcpy(Ap.data() + static_cast<size_t>(i) * KC,
@@ -145,8 +153,7 @@ void gemm(float* C, const float* A, const float* B,
                     }
                 }
             };
-            const int blocks = (M + MC - 1) / MC;
-            if (g_pool && M >= 192) g_pool->parallel_for(blocks, do_ic);
+            if (g_pool && blocks > 1) g_pool->parallel_for(blocks, do_ic);
             else do_ic(0, blocks);
         }
     }

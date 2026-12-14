@@ -11,6 +11,10 @@ void rmsnorm_add(const float* x, const float* residual, const float* gamma,
 // out[i] = SiLU(gate[i]) * up[i]  (one pass, no intermediate SiLU buffer).
 void swiglu_act(const float* gate, const float* up, float* out, int n);
 
+// Backward of the above: dg = dh*up*SiLU'(gate), du = dh*SiLU(gate).
+void swiglu_backward(const float* gate, const float* up, const float* dh,
+                     float* dg, float* du, int n);
+
 // Numerically stable fused softmax + cross-entropy: returns -log p[target].
 float softmax_ce(const float* logits, int n, int target);
 

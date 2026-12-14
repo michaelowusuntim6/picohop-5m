@@ -42,6 +42,9 @@ target_link_libraries(prep_data PRIVATE picohop_core)
 add_executable(infer cpp/src/infer.cpp)
 target_link_libraries(infer PRIVATE picohop_core)
 
+add_executable(train cpp/src/train.cpp)
+target_link_libraries(train PRIVATE picohop_core)
+
 add_executable(test_tokenizer tests/test_tokenizer.cpp)
 target_link_libraries(test_tokenizer PRIVATE picohop_core)
 

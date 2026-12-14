@@ -136,3 +136,57 @@ bash scripts/build_cpp.sh
 ## 8. License
 
 Apache 2.0 — LICENSE file is not included in this release.
+
+## 9. Bare-Metal C++ Training Engine (working tree, not released)
+
+A hand-written C++17 training engine (`bin/train`) with an analytic backward pass,
+AVX1-tuned GEMM, fused kernels and a persistent pthread pool. **The 1.5× training
+speedup gate was NOT met**, so no `v0.2.0` tag exists; these numbers are honest
+measurements on the i5-3210M.
+
+### Verified correctness
+
+| Check | Result |
+|---|---|
+| Finite-difference gradient check (double-precision reference) | max_rel 1.78e-5 / 1.88e-5 / 2.61e-5 (L=2 / L=4 / full model), threshold 1e-4 ✅ |
+| GEMM correctness (16 shapes incl. 4096×128×128) | max_abs_diff < 2.1e-6 ✅ |
+| Fused kernels vs unfused | RMSNorm 2.4e-7, SwiGLU 6.0e-8 (5.0× faster), softmax+CE 0.0, AdamW 9.3e-10 ✅ |
+| PyTorch↔C++ parity (unchanged) | FP16 1.006e-5, FP8 8.607e-5 ✅ |
+
+### Training throughput (batch 4 × 1024, measured with `bin/train`)
+
+| Threads | tok/s | ms/step |
+|---|---|---|
+| 1 | 107.2 | 38,206 |
+| 2 | 142.6 | 28,732 |
+| 4 | **173.9** | 23,550 |
+| PyTorch baseline | 296.39 | 13,800 |
+
+4-thread scaling = 1.62× over 1 thread (thread-scaling target ≥1.6× ✅), but
+Stage 1 is **0.59×** the PyTorch baseline (speedup gate ≥1.5× ❌). At the full
+4,096-token context the engine measures **75.3 tok/s** vs the 92.32 PyTorch
+baseline (**0.82×**, gate ❌).
+
+### Parallel prefill (shipped and measured)
+
+| Context | Baseline (per-token) | Parallel prefill | Speedup |
+|---|---|---|---|
+| 512 | 93.40 tok/s | 464.54 tok/s | 4.98× |
+| 1,024 | 79.41 tok/s | 323.46 tok/s | 4.07× |
+| 2,048 | 60.64 tok/s | 237.58 tok/s | 3.92× |
+| 4,096 | 39.64 tok/s | 146.11 tok/s | **3.69×** ✅ |
+
+### Why training is slower than PyTorch
+
+The attention path in the training engine is still scalar (no SIMD dot products)
+and the backward is O(S²) per head; the GEMMs are already faster than PyTorch's
+AVX1 fallback (peak 25.4 GFLOP/s). Per-token throughput at batch 1 (172 tok/s) is
+actually higher than PyTorch's per-microbatch rate (74 tok/s), but PyTorch's
+batched 4×1024 step amortizes better. Reaching 444 tok/s would need a SIMD,
+tile-parallel attention backward.
+
+### What is in the tree
+
+`cpp/src/train.cpp` (`bin/train`), `cpp/src/backward.cpp`, `cpp/src/gemm.cpp`,
+`cpp/src/kernels.cpp`, `cpp/src/thread_pool.cpp`, `tests/test_gemm.cpp`,
+`tests/test_kernels.cpp`, `tests/test_backward.cpp`, `docs/BASELINE_PROFILE.md`.

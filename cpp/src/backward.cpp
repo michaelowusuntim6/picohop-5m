@@ -204,6 +204,7 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
     const int C = static_cast<int>(candidates.size());
     const float eps = h.rms_norm_eps;
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    ThreadPool* pool = model_.pool();
 
     std::vector<float> x(static_cast<size_t>(S) * D);
     for (int t = 0; t < S; ++t) {
@@ -257,35 +258,43 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
         // Attention with saved lse; no S x S matrix.
         a.o.assign(static_cast<size_t>(S) * HH, 0.0f);
         a.lse.resize(static_cast<size_t>(S) * Hq);
-        for (int t = 0; t < S; ++t) {
-            const int lo = global_pair ? 0 : std::max(0, t - static_cast<int>(h.swa_window) + 1);
-            for (int q = 0; q < Hq; ++q) {
-                const float* qi = a.qfinal.data() + static_cast<size_t>(t) * HH + q * hd;
-                float mx = -std::numeric_limits<float>::infinity();
-                for (int j = lo; j <= t; ++j) {
-                    const float* kj = a.kfinal.data() + static_cast<size_t>(j) * hd;
-                    float s = 0;
-                    for (int i = 0; i < hd; ++i) s += qi[i] * kj[i];
-                    mx = std::max(mx, s * scale);
-                }
-                float sum = 0;
-                std::vector<float> p(static_cast<size_t>(t - lo + 1));
-                for (int j = lo; j <= t; ++j) {
-                    const float* kj = a.kfinal.data() + static_cast<size_t>(j) * hd;
-                    float s = 0;
-                    for (int i = 0; i < hd; ++i) s += qi[i] * kj[i];
-                    p[static_cast<size_t>(j - lo)] = std::exp(s * scale - mx);
-                    sum += p[static_cast<size_t>(j - lo)];
-                }
-                a.lse[static_cast<size_t>(t) * Hq + q] = mx + std::log(sum);
-                float* oi = a.o.data() + static_cast<size_t>(t) * HH + q * hd;
-                for (int j = lo; j <= t; ++j) {
-                    const float alpha = p[static_cast<size_t>(j - lo)] / sum;
-                    const float* vj = a.v.data() + static_cast<size_t>(j) * hd;
-                    for (int i = 0; i < hd; ++i) oi[i] += alpha * vj[i];
+        // Training keeps K/V in plain float arrays: the FP8/FP16 KV cache is an
+        // inference feature and quantization must not enter the gradient path.
+        auto attend_range = [&](int qb, int qe) {
+            thread_local std::vector<float> p;
+            for (int q = qb; q < qe; ++q) {
+                for (int t = 0; t < S; ++t) {
+                    const int lo = global_pair ? 0
+                        : std::max(0, t - static_cast<int>(h.swa_window) + 1);
+                    const float* qi = a.qfinal.data() + static_cast<size_t>(t) * HH + q * hd;
+                    float mx = -std::numeric_limits<float>::infinity();
+                    for (int j = lo; j <= t; ++j) {
+                        const float* kj = a.kfinal.data() + static_cast<size_t>(j) * hd;
+                        float s = 0;
+                        for (int i = 0; i < hd; ++i) s += qi[i] * kj[i];
+                        mx = std::max(mx, s * scale);
+                    }
+                    float sum = 0;
+                    p.resize(static_cast<size_t>(t - lo + 1));
+                    for (int j = lo; j <= t; ++j) {
+                        const float* kj = a.kfinal.data() + static_cast<size_t>(j) * hd;
+                        float s = 0;
+                        for (int i = 0; i < hd; ++i) s += qi[i] * kj[i];
+                        p[static_cast<size_t>(j - lo)] = std::exp(s * scale - mx);
+                        sum += p[static_cast<size_t>(j - lo)];
+                    }
+                    a.lse[static_cast<size_t>(t) * Hq + q] = mx + std::log(sum);
+                    float* oi = a.o.data() + static_cast<size_t>(t) * HH + q * hd;
+                    for (int j = lo; j <= t; ++j) {
+                        const float alpha = p[static_cast<size_t>(j - lo)] / sum;
+                        const float* vj = a.v.data() + static_cast<size_t>(j) * hd;
+                        for (int i = 0; i < hd; ++i) oi[i] += alpha * vj[i];
+                    }
                 }
             }
-        }
+        };
+        if (pool && S >= 128) pool->parallel_for(Hq, attend_range);
+        else attend_range(0, Hq);
 
         a.x1.resize(x.size());
         gemm(a.x1.data(), a.o.data(), lw.wo_t.data(), S, D, HH);
@@ -367,8 +376,9 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
     // dY = dlogits @ Wcand  (Wcand row-major [C,D])
     gemm(dy.data(), dlogits.data(), cw.data(), S, D, C);
     std::vector<float> dy_final(static_cast<size_t>(S) * D);
+    final_norm_grad_.assign(D, 0.0f);
     rms_backward(dy.data(), x.data(), invfinal.data(), W.final_norm.data(),
-                 dy_final.data(), nullptr, S, D);
+                 dy_final.data(), final_norm_grad_.data(), S, D);
 
     std::vector<float> tmp;
     std::vector<float> dcur = dy_final;  // gradient wrt current layer output
@@ -381,12 +391,7 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
         std::vector<float> dh(static_cast<size_t>(S) * F);
         gemm(dh.data(), dcur.data(), lw.w_down.data(), S, F, D);
         std::vector<float> dg(static_cast<size_t>(S) * F), du(static_cast<size_t>(S) * F);
-        for (size_t i = 0; i < dh.size(); ++i) {
-            const float sig = 1.0f / (1.0f + std::exp(-a.gate[i]));
-            const float silu_p = sig * (1.0f + a.gate[i] * (1.0f - sig));
-            dg[i] = dh[i] * a.up[i] * silu_p;
-            du[i] = dh[i] * (a.gate[i] * sig);
-        }
+        swiglu_backward(a.gate.data(), a.up.data(), dh.data(), dg.data(), du.data(), S * F);
         weight_grad(g.w_gate.data(), dg.data(), a.xf.data(), F, D, S, tmp);
         weight_grad(g.w_up.data(), du.data(), a.xf.data(), F, D, S, tmp);
         std::vector<float> dxf(static_cast<size_t>(S) * D);
@@ -406,9 +411,15 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
         gemm(doatt.data(), dattn.data(), lw.wo.data(), S, HH, D);
 
         std::vector<float> dq(static_cast<size_t>(S) * HH, 0.0f);
-        std::vector<float> dkself(static_cast<size_t>(S) * hd, 0.0f);
-        std::vector<float> dvself(static_cast<size_t>(S) * hd, 0.0f);
-        for (int q = 0; q < Hq; ++q) {
+        // Per-head dK/dV buffers avoid cross-thread races; reduced afterwards.
+        std::vector<std::vector<float>> dk_head(static_cast<size_t>(Hq),
+                                               std::vector<float>(static_cast<size_t>(S) * hd, 0.0f));
+        std::vector<std::vector<float>> dv_head(static_cast<size_t>(Hq),
+                                               std::vector<float>(static_cast<size_t>(S) * hd, 0.0f));
+        auto attend_bwd_range = [&](int qb, int qe) {
+        for (int q = qb; q < qe; ++q) {
+            float* dkself = dk_head[static_cast<size_t>(q)].data();
+            float* dvself = dv_head[static_cast<size_t>(q)].data();
             for (int t = 0; t < S; ++t) {
                 const int lo = ((l / 2) % 2 == 1) ? 0
                     : std::max(0, t - static_cast<int>(h.swa_window) + 1);
@@ -426,14 +437,26 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
                     for (int i = 0; i < hd; ++i) { s += qi[i] * kj[i]; dp += doi[i] * vj[i]; }
                     const float p = std::exp(s * scale - lse);
                     const float ds = p * (dp - Di);
-                    float* dkj = dkself.data() + static_cast<size_t>(j) * hd;
-                    float* dvj = dvself.data() + static_cast<size_t>(j) * hd;
+                    float* dkj = dkself + static_cast<size_t>(j) * hd;
+                    float* dvj = dvself + static_cast<size_t>(j) * hd;
                     for (int i = 0; i < hd; ++i) {
                         dqi[i] += scale * ds * kj[i];
                         dkj[i] += scale * ds * qi[i];
                         dvj[i] += p * doi[i];
                     }
                 }
+            }
+        }
+        };
+        if (pool && S >= 128) pool->parallel_for(Hq, attend_bwd_range);
+        else attend_bwd_range(0, Hq);
+
+        std::vector<float> dkself(static_cast<size_t>(S) * hd, 0.0f);
+        std::vector<float> dvself(static_cast<size_t>(S) * hd, 0.0f);
+        for (int q = 0; q < Hq; ++q) {
+            for (size_t i = 0; i < dkself.size(); ++i) {
+                dkself[i] += dk_head[static_cast<size_t>(q)][i];
+                dvself[i] += dv_head[static_cast<size_t>(q)][i];
             }
         }
 

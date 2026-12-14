@@ -78,6 +78,31 @@ void swiglu_act(const float* gate, const float* up, float* out, int n) {
     }
 }
 
+void swiglu_backward(const float* gate, const float* up, const float* dh,
+                     float* dg, float* du, int n) {
+    // sigma(z) = e/(1+e) with e = exp(z); SiLU'(z) = sigma*(1 + z*(1-sigma)).
+    int i = 0;
+    const __m256 one = _mm256_set1_ps(1.0f);
+    for (; i + 8 <= n; i += 8) {
+        const __m256 g = _mm256_loadu_ps(gate + i);
+        const __m256 u = _mm256_loadu_ps(up + i);
+        const __m256 d = _mm256_loadu_ps(dh + i);
+        const __m256 e = exp256(g);
+        const __m256 den = _mm256_add_ps(one, e);
+        const __m256 sig = _mm256_div_ps(e, den);
+        const __m256 one_minus = _mm256_sub_ps(one, sig);
+        const __m256 silu_p = _mm256_mul_ps(sig,
+            _mm256_add_ps(one, _mm256_mul_ps(g, one_minus)));
+        _mm256_storeu_ps(dg + i, _mm256_mul_ps(_mm256_mul_ps(d, u), silu_p));
+        _mm256_storeu_ps(du + i, _mm256_mul_ps(d, _mm256_mul_ps(g, sig)));
+    }
+    for (; i < n; ++i) {
+        const float sig = 1.0f / (1.0f + std::exp(-gate[i]));
+        dg[i] = dh[i] * up[i] * sig * (1.0f + gate[i] * (1.0f - sig));
+        du[i] = dh[i] * gate[i] * sig;
+    }
+}
+
 float softmax_ce(const float* logits, int n, int target) {
     // Stable fused log-softmax: log p_i = z_i - m - log sum_j exp(z_j - m).
     float mx = logits[0];

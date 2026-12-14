@@ -42,6 +42,7 @@ public:
     void refresh_transposed();
     Model& model() { return model_; }
     std::vector<float>& emb_grad() { return emb_grad_; }
+    std::vector<float>& final_norm_grad() { return final_norm_grad_; }
     std::vector<LayerGrad>& grads() { return grads_; }
 
 private:
@@ -67,6 +68,7 @@ private:
     std::vector<Acts> acts_;
     std::vector<float> cos_, sin_;
     std::vector<float> emb_grad_;
+    std::vector<float> final_norm_grad_;
     std::vector<LayerGrad> grads_;
     std::vector<float> debug_hidden_;
     std::vector<std::vector<float>> debug_layers_;

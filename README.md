@@ -99,6 +99,8 @@ To train and run a 24-layer neural model on standard multi-core CPUs without run
 
 4. **Minimal Runtime Dependencies**: Inference and data preprocessing run directly against the C standard library (`libc`, `libm`, `pthread`) without requiring external GPU runtimes or heavy BLAS libraries.
 
+A native C++17 training engine (`bin/train`, AVX1-tuned GEMM, fused kernels, flash-attention-style backward, no external ML libraries) is included alongside the PyTorch reference (`python/train.py`). Measured on the i5-3210M it reaches 174 tok/s at Stage 1 (0.59× the PyTorch baseline) and 146 tok/s parallel prefill at 4K (3.69× the per-token baseline); the training speedup is not yet competitive, so the engine is provided but not released as the default path.
+
 ## 4. How the Model Performs Long-Context Multi-Step Recall
 
 1. **Hierarchical Information Routing**: The 6 local sliding-window pairs act as local syntax and induction heads, binding adjacent tokens (such as variable names and their assigned values) into dense representations within a 512-token radius.

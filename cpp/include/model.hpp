@@ -77,6 +77,7 @@ public:
     // Persistent worker count for GEMM/attention (1 or 4 on this machine).
     void set_threads(int n);
     int threads() const { return pool_ ? pool_->size() : 1; }
+    ThreadPool* pool() { return pool_.get(); }
 
     const ModelHeader& header() const { return w_.header; }
     ModelWeights& weights() { return w_; }
