@@ -64,40 +64,54 @@ uint16_t sample(const float* logits, uint32_t n, float temp, float top_p,
 void usage() {
     std::fprintf(stderr,
         "Usage: infer <model.bin> <vocab.trie|-> [prompt] "
-        "[--tokens N] [--temp T] [--top-p P] [--ids CSV] [--logits PATH]\n");
+        "[--model PATH] [--vocab PATH] [--tokens|--max-new-tokens N] "
+        "[--temp T] [--top-p P] [--ids CSV] [--logits PATH] "
+        "[--prompt-repeat N] [--measure]\n");
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
     using namespace picohop;
-    if (argc < 3) { usage(); return 1; }
-
-    const std::string model_path = argv[1];
-    const std::string trie_path = argv[2];
-    std::string prompt;
-    std::string ids_str;
-    std::string logits_path;
+    std::string model_path, trie_path, prompt, ids_str, logits_path;
     int n_gen = 64;
+    int prompt_repeat = 0;
+    bool measure = false;
     float temp = 0.8f;
     float top_p = 0.9f;
+    int positional = 0;
 
-    for (int i = 3; i < argc; ++i) {
+    for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--tokens" && i + 1 < argc) {
-            n_gen = std::atoi(argv[++i]);
-        } else if (a == "--temp" && i + 1 < argc) {
-            temp = static_cast<float>(std::atof(argv[++i]));
-        } else if (a == "--top-p" && i + 1 < argc) {
-            top_p = static_cast<float>(std::atof(argv[++i]));
-        } else if (a == "--ids" && i + 1 < argc) {
-            ids_str = argv[++i];
-        } else if (a == "--logits" && i + 1 < argc) {
-            logits_path = argv[++i];
+        auto value = [&]() -> std::string {
+            return (i + 1 < argc) ? argv[++i] : std::string();
+        };
+        if (a == "--model") {
+            model_path = value();
+        } else if (a == "--vocab") {
+            trie_path = value();
+        } else if (a == "--tokens" || a == "--max-new-tokens") {
+            n_gen = std::atoi(value().c_str());
+        } else if (a == "--temp") {
+            temp = static_cast<float>(std::atof(value().c_str()));
+        } else if (a == "--top-p") {
+            top_p = static_cast<float>(std::atof(value().c_str()));
+        } else if (a == "--ids") {
+            ids_str = value();
+        } else if (a == "--logits") {
+            logits_path = value();
+        } else if (a == "--prompt-repeat") {
+            prompt_repeat = std::atoi(value().c_str());
+        } else if (a == "--measure") {
+            measure = true;
         } else if (!a.empty() && a[0] != '-') {
-            if (prompt.empty()) prompt = a;
+            if (positional == 0 && model_path.empty()) model_path = a;
+            else if (positional == 1 && trie_path.empty()) trie_path = a;
+            else if (prompt.empty()) prompt = a;
+            ++positional;
         }
     }
+    if (model_path.empty() || trie_path.empty()) { usage(); return 1; }
 
     Model model;
     if (!model.load(model_path)) {
@@ -129,6 +143,12 @@ int main(int argc, char** argv) {
         }
     } else if (have_vocab) {
         vocab.encode(prompt, prompt_tokens);
+    }
+    if (prompt_repeat > 0) {
+        prompt_tokens.clear();
+        for (int i = 0; i < prompt_repeat && i < static_cast<int>(h.max_seq_len); ++i) {
+            prompt_tokens.push_back(static_cast<uint16_t>(i % h.vocab_size));
+        }
     }
     if (prompt_tokens.empty()) prompt_tokens.push_back(0);  // <|pad|> as a start token
 
@@ -175,5 +195,15 @@ int main(int argc, char** argv) {
                 model.kv().local_bytes(), model.kv().reader_global_bytes());
     std::printf("flags: use_csa2=%u use_fp8_kv=%u\n", h.use_csa2, h.use_fp8_kv);
     std::printf("output: %s\n", text.c_str());
+    if (measure) {
+        std::printf("measure_prefill_tokens=%zu\n", prompt_tokens.size());
+        std::printf("measure_prefill_seconds=%.4f\n", prefill_s);
+        std::printf("measure_prefill_tok_per_s=%.2f\n",
+                    prompt_tokens.size() / std::max(prefill_s, 1e-9));
+        std::printf("measure_decode_tokens=%zu\n", generated.size());
+        std::printf("measure_decode_seconds=%.4f\n", decode_s);
+        std::printf("measure_decode_tok_per_s=%.2f\n",
+                    generated.size() / std::max(decode_s, 1e-9));
+    }
     return 0;
 }
