@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 namespace picohop {
 
@@ -100,6 +101,117 @@ void swiglu_backward(const float* gate, const float* up, const float* dh,
         const float sig = 1.0f / (1.0f + std::exp(-gate[i]));
         dg[i] = dh[i] * up[i] * sig * (1.0f + gate[i] * (1.0f - sig));
         du[i] = dh[i] * gate[i] * sig;
+    }
+}
+
+void gla_forward(const float* q, const float* k, const float* v,
+                 const float* alpha, const float* beta, int S, int Hq, int hd,
+                 float* y, float* states_prev) {
+    // Reference: https://arxiv.org/html/2312.06635v5 section 4.1 (recurrent form).
+    std::vector<float> state(static_cast<size_t>(hd) * hd, 0.0f);
+    std::vector<float> kbar(static_cast<size_t>(hd));
+    for (int t = 0; t < S; ++t) {
+        float* prev = states_prev + static_cast<size_t>(t) * hd * hd;
+        std::copy(state.begin(), state.end(), prev);
+        // Decay: S = diag(alpha) S  (row scaling), AVX1 8 lanes at a time.
+        for (int i = 0; i < hd; ++i) {
+            const __m256 a = _mm256_set1_ps(alpha[static_cast<size_t>(t) * hd + i]);
+            float* row = state.data() + static_cast<size_t>(i) * hd;
+            int j = 0;
+            for (; j + 8 <= hd; j += 8) {
+                _mm256_storeu_ps(row + j, _mm256_mul_ps(a, _mm256_loadu_ps(row + j)));
+            }
+            for (; j < hd; ++j) row[j] *= alpha[static_cast<size_t>(t) * hd + i];
+        }
+        // Rank-1 update: S += (beta * k) v^T
+        for (int i = 0; i < hd; ++i) {
+            kbar[static_cast<size_t>(i)] = beta[static_cast<size_t>(t) * hd + i] *
+                                           k[static_cast<size_t>(t) * hd + i];
+        }
+        for (int i = 0; i < hd; ++i) {
+            const __m256 kb = _mm256_set1_ps(kbar[static_cast<size_t>(i)]);
+            float* row = state.data() + static_cast<size_t>(i) * hd;
+            int j = 0;
+            for (; j + 8 <= hd; j += 8) {
+                const __m256 vv = _mm256_loadu_ps(v + static_cast<size_t>(t) * hd + j);
+                _mm256_storeu_ps(row + j, _mm256_add_ps(_mm256_loadu_ps(row + j),
+                                                       _mm256_mul_ps(kb, vv)));
+            }
+            for (; j < hd; ++j) row[j] += kbar[static_cast<size_t>(i)] * v[static_cast<size_t>(t) * hd + j];
+        }
+        // Readout y_t[h] = S^T q_t[h]
+        for (int h = 0; h < Hq; ++h) {
+            const float* qh = q + (static_cast<size_t>(t) * Hq + h) * hd;
+            float* yh = y + (static_cast<size_t>(t) * Hq + h) * hd;
+            for (int j = 0; j < hd; ++j) {
+                float s = 0.0f;
+                for (int i = 0; i < hd; ++i) s += state[static_cast<size_t>(i) * hd + j] * qh[i];
+                yh[j] = s;
+            }
+        }
+    }
+}
+
+void gla_backward(const float* q, const float* k, const float* v,
+                  const float* alpha, const float* beta, const float* dy,
+                  const float* states_prev, int S, int Hq, int hd,
+                  float* dq, float* dk, float* dv, float* dalpha, float* dbeta) {
+    std::vector<float> dS(static_cast<size_t>(hd) * hd, 0.0f);
+    std::vector<float> St(static_cast<size_t>(hd) * hd);
+    std::vector<float> kbar(static_cast<size_t>(hd));
+    for (int t = S - 1; t >= 0; --t) {
+        // Recompute S_t = diag(alpha) S_{t-1} + kbar v^T from the saved state.
+        const float* prev = states_prev + static_cast<size_t>(t) * hd * hd;
+        for (int i = 0; i < hd; ++i) {
+            kbar[static_cast<size_t>(i)] = beta[static_cast<size_t>(t) * hd + i] *
+                                           k[static_cast<size_t>(t) * hd + i];
+        }
+        for (int i = 0; i < hd; ++i) {
+            for (int j = 0; j < hd; ++j) {
+                St[static_cast<size_t>(i) * hd + j] =
+                    alpha[static_cast<size_t>(t) * hd + i] * prev[static_cast<size_t>(i) * hd + j] +
+                    kbar[static_cast<size_t>(i)] * v[static_cast<size_t>(t) * hd + j];
+            }
+        }
+        // Readout: y = S^T q  -> dq = S dy, dS += q dy^T
+        for (int h = 0; h < Hq; ++h) {
+            const float* qh = q + (static_cast<size_t>(t) * Hq + h) * hd;
+            const float* dyh = dy + (static_cast<size_t>(t) * Hq + h) * hd;
+            float* dqh = dq + (static_cast<size_t>(t) * Hq + h) * hd;
+            for (int i = 0; i < hd; ++i) {
+                float s = 0.0f;
+                for (int j = 0; j < hd; ++j) s += St[static_cast<size_t>(i) * hd + j] * dyh[j];
+                dqh[i] += s;
+            }
+            for (int i = 0; i < hd; ++i) {
+                for (int j = 0; j < hd; ++j) {
+                    dS[static_cast<size_t>(i) * hd + j] += qh[i] * dyh[j];
+                }
+            }
+        }
+        // Rank-1 update gradients.
+        for (int j = 0; j < hd; ++j) {
+            float s = 0.0f;
+            for (int i = 0; i < hd; ++i) s += dS[static_cast<size_t>(i) * hd + j] * kbar[static_cast<size_t>(i)];
+            dv[static_cast<size_t>(t) * hd + j] += s;
+        }
+        for (int i = 0; i < hd; ++i) {
+            float dkb = 0.0f;
+            for (int j = 0; j < hd; ++j) dkb += dS[static_cast<size_t>(i) * hd + j] * v[static_cast<size_t>(t) * hd + j];
+            dk[static_cast<size_t>(t) * hd + i] += beta[static_cast<size_t>(t) * hd + i] * dkb;
+            dbeta[static_cast<size_t>(t) * hd + i] += k[static_cast<size_t>(t) * hd + i] * dkb;
+        }
+        // dalpha = rowsum(dS * S_prev); then propagate dS through the decay.
+        for (int i = 0; i < hd; ++i) {
+            float s = 0.0f;
+            for (int j = 0; j < hd; ++j) s += dS[static_cast<size_t>(i) * hd + j] * prev[static_cast<size_t>(i) * hd + j];
+            dalpha[static_cast<size_t>(t) * hd + i] += s;
+            const __m256 a = _mm256_set1_ps(alpha[static_cast<size_t>(t) * hd + i]);
+            float* row = dS.data() + static_cast<size_t>(i) * hd;
+            int j = 0;
+            for (; j + 8 <= hd; j += 8) _mm256_storeu_ps(row + j, _mm256_mul_ps(a, _mm256_loadu_ps(row + j)));
+            for (; j < hd; ++j) row[j] *= alpha[static_cast<size_t>(t) * hd + i];
+        }
     }
 }
 
