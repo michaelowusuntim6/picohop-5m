@@ -6,12 +6,12 @@
 
 namespace picohop {
 namespace {
-constexpr size_t FP8_VEC = 36;              // 32 codes + FP32 scale
 constexpr size_t FP16_VEC_BYTES = 64;       // 32 halves
 }  // namespace
 
 HybridKVCache::HybridKVCache(const Config& cfg) : cfg_(cfg) {
-    const size_t g_stride = 3 * FP8_VEC;
+    global_vec_bytes_ = cfg_.use_fp8_kv ? FP8_VEC_BYTES : FP16_VEC_BYTES;
+    const size_t g_stride = 3 * global_vec_bytes_;
     const size_t l_stride = 3 * FP16_VEC_BYTES;
 
     global_.resize(cfg_.n_global_slots);
@@ -26,15 +26,28 @@ HybridKVCache::HybridKVCache(const Config& cfg) : cfg_(cfg) {
 
 void HybridKVCache::write_global(uint32_t t, uint32_t slot,
                                  const float* k_source, const float* k_reader, const float* v) {
-    uint8_t* base = global_[slot].data() + static_cast<size_t>(t) * 3 * FP8_VEC;
-    fp8_quantize(k_source, cfg_.head_dim, base + 0 * FP8_VEC);
-    fp8_quantize(k_reader, cfg_.head_dim, base + 1 * FP8_VEC);
-    fp8_quantize(v,         cfg_.head_dim, base + 2 * FP8_VEC);
+    uint8_t* base = global_[slot].data() + static_cast<size_t>(t) * 3 * global_vec_bytes_;
+    const float* vecs[3] = {k_source, k_reader, v};
+    for (uint32_t w = 0; w < 3; ++w) {
+        uint8_t* dst = base + w * global_vec_bytes_;
+        if (cfg_.use_fp8_kv) {
+            fp8_quantize(vecs[w], cfg_.head_dim, dst);
+        } else {
+            uint16_t* h = reinterpret_cast<uint16_t*>(dst);
+            for (uint32_t i = 0; i < cfg_.head_dim; ++i) h[i] = float_to_half(vecs[w][i]);
+        }
+    }
 }
 
 void HybridKVCache::read_global(uint32_t t, uint32_t slot, uint32_t which, float* out) const {
-    const uint8_t* base = global_[slot].data() + static_cast<size_t>(t) * 3 * FP8_VEC;
-    fp8_dequantize(base + which * FP8_VEC, cfg_.head_dim, out);
+    const uint8_t* base = global_[slot].data() + static_cast<size_t>(t) * 3 * global_vec_bytes_;
+    const uint8_t* src = base + which * global_vec_bytes_;
+    if (cfg_.use_fp8_kv) {
+        fp8_dequantize(src, cfg_.head_dim, out);
+    } else {
+        const uint16_t* h = reinterpret_cast<const uint16_t*>(src);
+        for (uint32_t i = 0; i < cfg_.head_dim; ++i) out[i] = half_to_float(h[i]);
+    }
 }
 
 void HybridKVCache::write_local(uint32_t t, uint32_t slot,

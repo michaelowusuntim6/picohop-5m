@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <numeric>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -62,8 +63,8 @@ uint16_t sample(const float* logits, uint32_t n, float temp, float top_p,
 
 void usage() {
     std::fprintf(stderr,
-        "Usage: infer <model.bin> <vocab.trie> [prompt] "
-        "[--tokens N] [--temp T] [--top-p P]\n");
+        "Usage: infer <model.bin> <vocab.trie|-> [prompt] "
+        "[--tokens N] [--temp T] [--top-p P] [--ids CSV] [--logits PATH]\n");
 }
 
 }  // namespace
@@ -75,6 +76,8 @@ int main(int argc, char** argv) {
     const std::string model_path = argv[1];
     const std::string trie_path = argv[2];
     std::string prompt;
+    std::string ids_str;
+    std::string logits_path;
     int n_gen = 64;
     float temp = 0.8f;
     float top_p = 0.9f;
@@ -87,6 +90,10 @@ int main(int argc, char** argv) {
             temp = static_cast<float>(std::atof(argv[++i]));
         } else if (a == "--top-p" && i + 1 < argc) {
             top_p = static_cast<float>(std::atof(argv[++i]));
+        } else if (a == "--ids" && i + 1 < argc) {
+            ids_str = argv[++i];
+        } else if (a == "--logits" && i + 1 < argc) {
+            logits_path = argv[++i];
         } else if (!a.empty() && a[0] != '-') {
             if (prompt.empty()) prompt = a;
         }
@@ -97,20 +104,32 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "infer: failed to load model %s\n", model_path.c_str());
         return 1;
     }
-    TrieVocab vocab;
-    if (!vocab.load(trie_path)) {
-        std::fprintf(stderr, "infer: failed to load trie %s\n", trie_path.c_str());
-        return 1;
-    }
-
     const ModelHeader& h = model.header();
-    if (h.vocab_size != vocab.vocab_size()) {
-        std::fprintf(stderr, "infer: vocab mismatch (%u vs %u)\n", h.vocab_size, vocab.vocab_size());
-        return 1;
+    TrieVocab vocab;
+    const bool have_vocab = trie_path != "-";
+    if (have_vocab) {
+        if (!vocab.load(trie_path)) {
+            std::fprintf(stderr, "infer: failed to load trie %s\n", trie_path.c_str());
+            return 1;
+        }
+        if (h.vocab_size != vocab.vocab_size()) {
+            std::fprintf(stderr, "infer: vocab mismatch (%u vs %u)\n",
+                         h.vocab_size, vocab.vocab_size());
+            return 1;
+        }
     }
 
     std::vector<uint16_t> prompt_tokens;
-    vocab.encode(prompt, prompt_tokens);
+    if (!ids_str.empty()) {
+        std::stringstream ss(ids_str);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            const long v = std::strtol(item.c_str(), nullptr, 10);
+            if (v >= 0 && v < h.vocab_size) prompt_tokens.push_back(static_cast<uint16_t>(v));
+        }
+    } else if (have_vocab) {
+        vocab.encode(prompt, prompt_tokens);
+    }
     if (prompt_tokens.empty()) prompt_tokens.push_back(0);  // <|pad|> as a start token
 
     std::vector<float> logits(h.vocab_size, 0.0f);
@@ -119,6 +138,15 @@ int main(int argc, char** argv) {
         if (!model.step(prompt_tokens[i], static_cast<uint32_t>(i), logits.data())) return 1;
     }
     const double prefill_s = std::chrono::duration<double>(Clock::now() - t0).count();
+
+    if (!logits_path.empty()) {
+        std::FILE* f = std::fopen(logits_path.c_str(), "wb");
+        if (!f) return 1;
+        std::fwrite(logits.data(), sizeof(float), h.vocab_size, f);
+        std::fclose(f);
+        std::printf("logits: wrote %u float32 values to %s\n", h.vocab_size, logits_path.c_str());
+        return 0;
+    }
 
     std::mt19937 rng(42);
     std::vector<uint16_t> generated;
@@ -133,7 +161,7 @@ int main(int argc, char** argv) {
     const double decode_s = std::chrono::duration<double>(Clock::now() - d0).count();
 
     std::string text;
-    vocab.decode(generated.data(), generated.size(), text);
+    if (have_vocab) vocab.decode(generated.data(), generated.size(), text);
     std::printf("PicoHop-5M inference (%u layers, d_model=%u)\n", h.n_layers, h.d_model);
     std::printf("prefill: %zu tokens in %.3f s = %.2f tok/s\n",
                 prompt_tokens.size(), prefill_s,

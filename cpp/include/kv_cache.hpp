@@ -1,5 +1,7 @@
 #pragma once
 
+#include "fp8_kv.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -49,10 +51,12 @@ public:
     uint32_t max_seq_len() const { return cfg_.max_seq_len; }
     uint32_t swa_window() const { return cfg_.swa_window; }
     uint32_t head_dim() const { return cfg_.head_dim; }
+    bool use_fp8_kv() const { return cfg_.use_fp8_kv; }
 
 private:
     Config cfg_;
-    std::vector<std::vector<uint8_t>> global_;  // [slot][t * 108]
+    size_t global_vec_bytes_ = FP8_VEC_BYTES;
+    std::vector<std::vector<uint8_t>> global_;  // [slot][t * 3 * global_vec_bytes_]
     std::vector<std::vector<uint8_t>> local_;   // [slot][(t % W) * 192]
     size_t global_bytes_ = 0;
     size_t local_bytes_ = 0;
