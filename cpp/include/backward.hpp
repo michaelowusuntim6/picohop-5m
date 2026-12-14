@@ -28,6 +28,16 @@ public:
                            bool do_backward = true);
 
     void zero_grads();
+    const std::vector<float>& debug_last_hidden() const { return debug_hidden_; }
+    const std::vector<std::vector<float>>& debug_layers() const { return debug_layers_; }
+    const std::vector<float>& debug_xn() const { return debug_xn_; }
+    const std::vector<float>& debug_q() const { return debug_q_; }
+    const std::vector<float>& debug_o() const { return debug_o_; }
+    const std::vector<float>& debug_x1() const { return debug_x1_; }
+    const std::vector<float>& debug_xf() const { return debug_xf_; }
+    const std::vector<float>& debug_act() const { return debug_act_; }
+    const std::vector<float>& debug_down() const { return debug_down_; }
+    const std::vector<float>& debug_x() const { return debug_x_; }
     // Rebuild the transposed weight copies after a parameter perturbation.
     void refresh_transposed();
     Model& model() { return model_; }
@@ -50,12 +60,17 @@ private:
                              const float* g, float* dx, float* dg, int rows, int n);
     void rope_forward(float* v, int S, int hd) const;
     void rope_backward(const float* din, float* out, int S, int hd) const;
+    void rope_forward_heads(float* v, int S, int nheads, int hd) const;
+    void rope_backward_heads(const float* din, float* out, int S, int nheads, int hd) const;
 
     Model model_;
     std::vector<Acts> acts_;
     std::vector<float> cos_, sin_;
     std::vector<float> emb_grad_;
     std::vector<LayerGrad> grads_;
+    std::vector<float> debug_hidden_;
+    std::vector<std::vector<float>> debug_layers_;
+    std::vector<float> debug_xn_, debug_q_, debug_o_, debug_x1_, debug_xf_, debug_act_, debug_down_, debug_x_;
 };
 
 }  // namespace picohop

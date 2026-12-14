@@ -60,6 +60,38 @@ void Trainer::rms_backward(const float* dy, const float* x, const float* inv,
     if (dg) std::copy(dgacc.begin(), dgacc.end(), dg);
 }
 
+void Trainer::rope_forward_heads(float* v, int S, int nheads, int hd) const {
+    for (int q = 0; q < nheads; ++q) {
+        for (int t = 0; t < S; ++t) {
+            const int np = hd / 2;
+            for (int i = 0; i < np; ++i) {
+                const float c = cos_[static_cast<size_t>(t) * np + i];
+                const float s = sin_[static_cast<size_t>(t) * np + i];
+                float* p = v + static_cast<size_t>(t) * nheads * hd + q * hd + 2 * i;
+                const float a = p[0], b = p[1];
+                p[0] = a * c - b * s;
+                p[1] = a * s + b * c;
+            }
+        }
+    }
+}
+
+void Trainer::rope_backward_heads(const float* din, float* out, int S, int nheads, int hd) const {
+    for (int q = 0; q < nheads; ++q) {
+        for (int t = 0; t < S; ++t) {
+            const int np = hd / 2;
+            for (int i = 0; i < np; ++i) {
+                const float c = cos_[static_cast<size_t>(t) * np + i];
+                const float s = sin_[static_cast<size_t>(t) * np + i];
+                const float* p = din + static_cast<size_t>(t) * nheads * hd + q * hd + 2 * i;
+                float* o = out + static_cast<size_t>(t) * nheads * hd + q * hd + 2 * i;
+                o[0] = p[0] * c + p[1] * s;
+                o[1] = -p[0] * s + p[1] * c;
+            }
+        }
+    }
+}
+
 void Trainer::rope_forward(float* v, int S, int hd) const {
     const int np = hd / 2;
     for (int t = 0; t < S; ++t) {
@@ -199,7 +231,7 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
             }
         }
         a.qfinal = a.qnorm;
-        rope_forward(a.qfinal.data(), S, HH);
+        rope_forward_heads(a.qfinal.data(), S, Hq, hd);
 
         const bool even = (l % 2 == 0);
         const bool global_pair = ((l / 2) % 2 == 1);
@@ -271,10 +303,13 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
         gemm(a.down.data(), a.actv.data(), lw.wdown_t.data(), S, D, F);
         x = a.x1;
         for (size_t i = 0; i < x.size(); ++i) x[i] += a.down[i];
+        if (debug_layers_.size() == h.n_layers) debug_layers_[l] = x;
+        else debug_layers_.push_back(x);
     }
 
     std::vector<float> yfinal(x.size()), invfinal(S);
     rms_forward(x.data(), W.final_norm.data(), yfinal.data(), invfinal.data(), S, D, eps);
+    debug_hidden_ = yfinal;
 
     // Sampled-candidate logits and loss.
     std::vector<float> cw(static_cast<size_t>(C) * D);
@@ -283,8 +318,13 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
                   W.tok_embeddings.data() + (static_cast<size_t>(candidates[c]) + 1) * D,
                   cw.begin() + static_cast<size_t>(c) * D);
     }
+    // cw is [C, D]; the projection needs B as [K=D, N=C], i.e. cw transposed.
+    std::vector<float> cwt(static_cast<size_t>(D) * C);
+    for (int c = 0; c < C; ++c) {
+        for (int d = 0; d < D; ++d) cwt[static_cast<size_t>(d) * C + c] = cw[static_cast<size_t>(c) * D + d];
+    }
     std::vector<float> logits(static_cast<size_t>(S) * C);
-    gemm(logits.data(), yfinal.data(), cw.data(), S, C, D);
+    gemm(logits.data(), yfinal.data(), cwt.data(), S, C, D);
     float loss = 0;
     std::vector<float> probs(static_cast<size_t>(S) * C);
     for (int t = 0; t < S; ++t) {
@@ -399,7 +439,7 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
 
         // Q: RoPE + QK-norm backward.
         std::vector<float> dqinv(static_cast<size_t>(S) * HH, 0.0f);
-        rope_backward(dq.data(), dqinv.data(), S, HH);
+        rope_backward_heads(dq.data(), dqinv.data(), S, Hq, hd);
         std::vector<float> dqraw(static_cast<size_t>(S) * HH);
         std::vector<float> dqg(static_cast<size_t>(hd), 0.0f);
         for (int t = 0; t < S; ++t) {
