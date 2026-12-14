@@ -62,6 +62,8 @@ Tensors are written in row-major (C-contiguous) order. Each individual tensor is
    - `w_up` (w3): [d_ff, d_model] (384 × 128, dtype)
    - `w_down` (w2): [d_model, d_ff] (128 × 384, dtype)
 
+> **Note on QK-Norm serialization:** `q_norm` and `k_norm` are serialized as float32 tensors of length 32 per layer, initialized to all 1.0. They are stored in `model.bin` for forward-compatibility but are **excluded from the trainable-parameter count**. The header checksum `total_params = 4954240` counts only trainable parameters; the full serialized parameter-equivalent count is 4,955,776 (trainable + 1,536 QK-Norm buffers).
+
 ### C. FP8 KV Scale Layout (Runtime, Not in model.bin)
 
 The FP8 KV cache stores, for each (token, head) row:

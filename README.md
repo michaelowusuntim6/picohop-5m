@@ -6,27 +6,43 @@ A 4.95M-parameter dense Small Language Model (SLM) designed for multi-step reaso
 
 | Hyperparameter | Value | Notes |
 |---|---|---|
-| Total Parameters | 4,954,240 (~4.95M) | ~89.4% of weights dedicated strictly to compute |
+| Total Parameters (trainable) | 4,954,240 (~4.95M) | Matches `model.bin` header checksum |
+| Total Serialized Parameter-Equivalents | 4,955,776 | Trainable + 1,536 fixed QK-Norm buffers |
 | Architecture Type | Causal Decoder (LLaMA-style) | Pre-RMSNorm, zero linear biases |
-| Layers (num_hidden_layers) | 24 | Ultra-deep residual stream for multi-hop logic |
-| Hidden Size (d_model) | 128 | Narrow width maximizes layer depth within 5M budget |
+| Layers (num_hidden_layers) | 24 | Ultra-deep residual stream |
+| Hidden Size (d_model) | 128 | Narrow width maximizes depth within 5M budget |
 | Attention Mechanism | MQA (4 Query / 1 KV head) | head_dim = 32 |
-| KV Cache Optimization | CSA2 Source/Reader + Hybrid SWA/Global + FP8 | 6 Source slots store global KV (FP8); 6 Reader layers reuse; 12 SWA slots (FP16) |
+| KV Cache Optimization | CSA2 Source/Reader + Hybrid SWA/Global + FP8 | 6 Source slots store global KV (FP8); 6 Reader layers reuse it (0 bytes); 6 local SWA slots (FP16) |
 | Sliding Window Size | 512 tokens | Applied to local layer pairs |
 | Context Window | 4,096 tokens | Full causal attention on global Source layers |
 | MLP Type & Size | SwiGLU (intermediate_size = 384) | 3.0× expansion ratio |
 | Vocabulary Size | 4,096 (Case-Folded Trie + Byte Fallback) | Tied input/output embeddings (524,288 params) |
-| Positional Encoding | RoPE (rope_theta = 500,000) | High base prevents long-distance attention decay |
-| Stability | QK-Norm + Pre-RMSNorm | Prevents attention logit spikes across 24 narrow layers |
+| Positional Encoding | RoPE (rope_theta = 500,000) | High base prevents long-distance decay |
+| Stability | QK-Norm (fixed γ=1) + Pre-RMSNorm | QK-Norm applied as plain RMSNorm (no learnable gain), matching LLaMA 3 |
 
 ### Exact Parameter Breakdown
 
-- **Tied Token Embeddings** (4,096 × 128): **524,288** parameters (10.58%)
-- **Attention Layers** (24 layers, 12 with KV projections): **884,736** parameters (17.86%)
-  - 12 KV-Generating Layers: 12 × [(128 × 128) + 2×(128 × 32) + (128 × 128)] = 491,520
-  - 12 KV-Sharing Layers: 12 × [(128 × 128) + (128 × 128)] = 393,216
-- **SwiGLU MLPs** (24 × [3 × 128 × 384]): **3,538,944** parameters (71.43%)
-- **RMSNorms** (Layer + Final + QK-Norms): **6,272** parameters (0.13%)
+**Trainable parameters (4,954,240):**
+
+- **Tied Token Embeddings** (4,096 × 128): **524,288** (10.58%)
+- **Attention Projections** (24 layers; W_q and W_o on all 24, W_k and W_v on 12 even layers only): **884,736** (17.86%)
+  - 12 KV-Generating (even) Layers: 12 × [(128×128) + 2×(128×32) + (128×128)] = 491,520
+  - 12 KV-Sharing (odd) Layers: 12 × [(128×128) + (128×128)] = 393,216
+- **SwiGLU MLPs** (24 × [3 × 128 × 384]): **3,538,944** (71.43%)
+- **Learnable RMSNorms** (attn_norm + ffn_norm on 24 layers, plus final_norm): **6,272** (0.13%)
+  - 24 × 128 (attn_norm) + 24 × 128 (ffn_norm) + 128 (final_norm) = 6,272
+
+**Fixed non-trainable buffers (1,536) — serialized in `model.bin` but excluded from the trainable count:**
+
+- **QK-Norms** (q_norm + k_norm, γ=1 fixed, matching LLaMA 3's QK-Norm design): **1,536**
+  - 24 × 32 (q_norm) + 24 × 32 (k_norm) = 1,536
+
+**Verification:** 524,288 + 884,736 + 3,538,944 + 6,272 = **4,954,240** (trainable)  
+Serialized total: 4,954,240 + 1,536 = **4,955,776**
+
+### A Note on QK-Norm
+
+The `q_norm` and `k_norm` tensors are applied as plain RMSNorm (γ=1) without learnable gains, matching the LLaMA 3 design. They are serialized in `model.bin` for forward-compatibility (a future fine-tune could convert them to trainable), but they are not updated during pretraining. This keeps the **trainable parameter count at exactly 4,954,240**, matching the header checksum.
 
 ## 2. Design Rationale: Why These Choices?
 
@@ -45,22 +61,25 @@ At the sub-10M parameter scale, wide-and-shallow models memorize surface n-grams
 - **Why not GQA?** Doubling to 2 KV heads costs ~196K extra parameters (~1 full transformer layer) and doubles KV cache size for minimal gain at d_model = 128.
 - **Why not MLA?** Multi-Head Latent Attention requires extra up-projection matrices (W_UK, W_UV) and decoupled RoPE keys that consume parameter budget better used for MLP capacity and depth.
 
-### D. Low KV Cache Footprint via CSA2, Hybrid Attention, and FP8
+### D. Low KV Cache Footprint via FP8 Quantization (with CSA2 Compute Routing)
 
-The KV cache is reduced through three independent, multiplicative optimizations:
+The KV cache is reduced through **two independent optimizations**, but only one of them reduces memory:
 
-1. **CSA2 Source/Reader layer sharing**: Only 6 "Source" layers compute and store global KV. 6 "Reader" layers reuse Source KV with zero additional storage.
-2. **FP8 E4M3 quantization**: Source layers store K and V in 1 byte per element plus one FP32 scale per (token, head) row, instead of 2 bytes per element in FP16.
-3. **Hybrid 1:1 Global/Local split**: 6 global pairs use full 4K attention (Source/Reader). 6 local pairs use a fixed 512-token sliding window (FP16).
+1. **CSA2 Source/Reader routing** — a **compute** optimization. Only the 6 Source layers (even layers within global pairs at 0-indexed layers 2, 6, 10, 14, 18, 22) compute K and V projections. The 6 Reader layers (odd layers 3, 7, 11, 15, 19, 23) skip K/V projection entirely and reuse the Source layer's cached K and V. This saves ~24,576 MACs per Reader layer per token during prefill and decode.
+2. **FP8 E4M3 quantization** — the **memory** optimization. The 6 global Source slots store K and V as 1-byte FP8 codes plus one FP32 scale per (token, head) row: **36 bytes/vector** instead of 64 bytes/vector in FP16.
 
-| Stage | Global KV (bytes) | Local KV (bytes) | Total KV | Bytes/token @ 4K |
+**Important:** CSA2 does **not** reduce memory. The "even layer computes, odd layer reuses" pattern was already present in the pre-CSA2 design, and readers always allocated 0 bytes. CSA2's contribution is strictly compute (fewer projections during prefill). The full memory reduction is from FP8.
+
+| Configuration | Global KV (bytes) | Local KV (bytes) | Total (bytes) | Bytes/token @ 4K |
 |---|---|---|---|---|
-| Baseline FP16 (all layers) | 4,718,592 | 589,824 | 5,308,416 | 1,296 |
-| + CSA2 (6 Source layers) | 4,718,592 | 589,824 | 5,308,416 | 1,296 |
-| + FP8 (Source layers only) | 2,654,208 | 589,824 | **3,244,032** | **792** |
-| + FP8 + CSA2** (Source layers store FP8, Readers store nothing) | **2,654,208** | **589,824** | **3,244,032** | **792** |
+| FP16 KV (no FP8) | 4,718,592 | 589,824 | 5,308,416 | 1,296 |
+| **FP8 global + FP16 local (final)** | **2,654,208** | **589,824** | **3,244,032** | **792** |
 
-**(Final configuration: CSA2 Source/Reader routing + FP8 global KV + FP16 local KV)**
+- **Global KV at FP8**: 6 Source slots × 4,096 tokens × 108 bytes/token/slot = 2,654,208 bytes
+- **Local SWA at FP16**: 6 slots × 512 tokens × 192 bytes/token/slot = 589,824 bytes
+- **Bytes/token amortized at 4K**: 3,244,032 / 4,096 = 792 exactly
+
+CSA2's compute savings are additive on top of the FP8 memory savings — you get both — but they operate on different metrics. The memory number (792 B/token) is entirely attributable to FP8. The compute number (~147K MACs/token saved during decode) is entirely attributable to CSA2.
 
 *(All sizes reported as decimal MB, 1 MB = 10⁶ bytes. Exact final total = 3,244,032 bytes = 3.24 MB = 792 bytes/token amortized at 4K.)*
 

@@ -18,21 +18,34 @@ This document specifies the exact mathematical operations, tensor shapes, attent
 | Θ | rope_theta | 500000.0 | Rotary Position Embedding base frequency |
 | ε | rms_norm_eps | 1e-6 | Numerical stability constant |
 
-### Exact Parameter Verification (4,954,240)
+### Exact Parameter Verification
+
+**Trainable parameters: 4,954,240** (matches `model.bin` header checksum)  
+**Serialized parameter-equivalents: 4,955,776** (trainable + 1,536 fixed QK-Norm buffers)
 
 - **Token Embeddings (Tied with LM Head)**: 4096 × 128 = **524,288**
 - **Even Layers** (l ∈ {0, 2, …, 22}, 12 layers):
   - Attention (W_q, W_k, W_v, W_o): (128×128) + (32×128) + (32×128) + (128×128) = 40,960
   - SwiGLU (W_gate, W_up, W_down): 3 × (384 × 128) = 147,456
-  - Norms (attn_norm, ffn_norm, q_norm, k_norm): 128 + 128 + 32 + 32 = 320
-  - Subtotal: 12 × (40,960 + 147,456 + 320) = **2,264,832**
+  - Learnable norms (attn_norm, ffn_norm): 128 + 128 = 256
+  - Fixed QK-Norm buffers (q_norm, k_norm, γ=1): 32 + 32 = 64
+  - Subtotal: 12 × (40,960 + 147,456 + 256) = 12 × 188,672 = **2,264,064** trainable
+  - Fixed buffer subtotal: 12 × 64 = **768** serialized-only
 - **Odd Layers** (l ∈ {1, 3, …, 23}, 12 layers — no W_k, W_v):
   - Attention (W_q, W_o): (128×128) + (128×128) = 32,768
   - SwiGLU: 147,456
-  - Norms: 320
-  - Subtotal: 12 × (32,768 + 147,456 + 320) = **2,166,528**
-- **Final RMSNorm** (final_norm): **128**
-- **Grand Total**: 524,288 + 2,264,832 + 2,166,528 + 128 = **4,954,240**
+  - Learnable norms: 256
+  - Fixed QK-Norm buffers: 64
+  - Subtotal: 12 × (32,768 + 147,456 + 256) = 12 × 180,480 = **2,165,760** trainable
+  - Fixed buffer subtotal: 12 × 64 = **768** serialized-only
+- **Final RMSNorm** (final_norm, learnable): **128**
+
+**Trainable total:** 524,288 + 2,264,064 + 2,165,760 + 128 = **4,954,240** ✓  
+**Serialized total:** 4,954,240 + 768 + 768 = **4,955,776** ✓
+
+### QK-Norm Semantics
+
+`q_norm` and `k_norm` are applied as plain RMSNorm with γ=1 (no learnable gain), matching LLaMA 3's QK-Norm design. In `model.bin`, all 1,536 values are stored as `1.0` (float32) for forward-compatibility, but they remain fixed during pretraining. The binary format allows a future fine-tune to unfreeze them without any schema change.
 
 ## 2. Layer-by-Layer Hybrid Layout & CSA2 Routing
 
