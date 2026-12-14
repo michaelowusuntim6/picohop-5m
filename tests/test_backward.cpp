@@ -30,12 +30,12 @@ void put_tensor(std::vector<uint8_t>& b, std::mt19937& rng, uint32_t n, float sc
 }
 
 // Mini model: L=4, D=64, F=128, Hq=2 (hd=32), V=256, S=32.
-void write_mini_model(const std::string& path) {
+void write_mini_model(const std::string& path, uint32_t layers = 4) {
     std::mt19937 rng(7);
     std::vector<uint8_t> h;
     h.reserve(256);
     put_u32(h, 0x354D4C53); put_u32(h, 1); put_u32(h, 0);
-    uint32_t vals[9] = {256, 64, 4, 2, 1, 128, 4096, 512, 2};
+    uint32_t vals[9] = {256, 64, layers, 2, 1, 128, 4096, 512, 2};
     for (uint32_t v : vals) put_u32(h, v);
     put_f32(h, 500000.0f); put_f32(h, 1e-6f);
     put_u32(h, 0x00CCCCCC); put_u32(h, 1); put_u32(h, 1); put_u32(h, 0);
@@ -44,7 +44,7 @@ void write_mini_model(const std::string& path) {
     std::vector<uint8_t> b = h;
     put_tensor(b, rng, 256 * 64, 0.02f, false);   // embeddings
     put_tensor(b, rng, 64, 1.0f, true);           // final_norm
-    for (uint32_t l = 0; l < 4; ++l) {
+    for (uint32_t l = 0; l < layers; ++l) {
         put_tensor(b, rng, 64, 1.0f, true);        // attn_norm
         put_tensor(b, rng, 32, 1.0f, true);        // q_norm
         put_tensor(b, rng, 32, 1.0f, true);        // k_norm
@@ -74,6 +74,7 @@ std::vector<ParamRef> refs(Trainer& tr) {
     ModelWeights& W = tr.model().weights();
     auto& gr = tr.grads();
     r.push_back({W.tok_embeddings.data(), tr.emb_grad().data(), "embed"});
+    // final_norm has no parameter slot in Trainer; skip it (fixed for this test).
     for (size_t l = 0; l < W.layers.size(); ++l) {
         auto& w = W.layers[l]; auto& g = gr[l];
         r.push_back({w.wq.data(), g.wq.data(), "wq"});
@@ -134,7 +135,7 @@ bool run_check(const std::string& path, int nparams, int S, int vocab, const cha
         if (std::find(chosen.begin(), chosen.end(), i) == chosen.end()) chosen.push_back(i);
     }
 
-    const float eps = 1e-3f;
+    const float eps = 1e-2f;
     float max_rel = 0.0f;
     for (size_t ci : chosen) {
         std::printf("  [%s] param %zu/%zu\n", label, ci, chosen.size()); std::fflush(stdout);
@@ -151,6 +152,7 @@ bool run_check(const std::string& path, int nparams, int S, int vocab, const cha
         tr.refresh_transposed();
         const float numeric = (lp - lm) / (2.0f * eps);
         const float rel = std::fabs(analytic - numeric) / (std::fabs(analytic) + 1e-8f);
+        std::printf("    %-12s rel %.3g (a=%.5g n=%.5g)\n", p.name.c_str(), rel, analytic, numeric);
         if (rel > max_rel) {
             max_rel = rel;
             std::printf("  worst so far: %s analytic %.6g numeric %.6g rel %.3g\n",
@@ -167,8 +169,11 @@ bool run_check(const std::string& path, int nparams, int S, int vocab, const cha
 
 int main() {
     const std::string mini = "/tmp/opencode/mini_model.bin";
-    write_mini_model(mini);
-    bool ok = run_check(mini, 50, 32, 256, "small config (L=4,D=64,V=256,S=32)");
+    write_mini_model(mini, 2);
+    bool ok = run_check(mini, 50, 32, 256, "mini L=2");
+    ok = run_check(mini, 50, 32, 256, "mini L=2") && ok;
+    write_mini_model(mini, 4);
+    ok = run_check(mini, 50, 32, 256, "small config (L=4,D=64,V=256,S=32)") && ok;
     ok = run_check("/tmp/opencode/test_model.bin", 20, 32, 4096, "full model (L=24,D=128,S=32)") && ok;
     std::printf("%s\n", ok ? "ALL TESTS PASSED" : "TESTS FAILED");
     return ok ? 0 : 1;

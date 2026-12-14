@@ -299,9 +299,11 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
         for (int c = 0; c < C; ++c) probs[static_cast<size_t>(t) * C + c] /= sum;
         int ti = -1;
         for (int c = 0; c < C; ++c) if (candidates[c] == target) { ti = c; break; }
-        const float margin = (ti >= 0) ? logits[static_cast<size_t>(t) * C + ti] - mx
-                                       : (float)(target - candidates[0]);
-        loss += mx + std::log(sum) - margin;
+        // -log p_target = logsumexp(z) - z_target, computed stably as
+        // mx + log(sum exp(z_j - mx)) - z_target.
+        const float target_logit = (ti >= 0) ? logits[static_cast<size_t>(t) * C + ti]
+                                             : static_cast<float>(target);
+        loss += mx + std::log(sum) - target_logit;
     }
     loss /= static_cast<float>(S);
     if (!do_backward) return loss;
@@ -470,10 +472,13 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
             for (size_t i = 0; i < dxn.size(); ++i) dxn[i] += add[i];
         }
 
-        std::vector<float> dgate(static_cast<size_t>(S) * D);
+        std::vector<float> dnorm(static_cast<size_t>(S) * D);
         rms_backward(dxn.data(), a.x.data(), a.inv_attn.data(), lw.attn_norm.data(),
-                     dgate.data(), g.attn_norm.data(), S, D);
-        dcur = dgate;  // residual addition already handled
+                     dnorm.data(), g.attn_norm.data(), S, D);
+        // x1 = x + Attention(norm1(x)): the residual path x -> x1 contributes
+        // dattn directly, in addition to the gradient through norm1.
+        dcur.resize(static_cast<size_t>(S) * D);
+        for (size_t i = 0; i < dcur.size(); ++i) dcur[i] = dattn[i] + dnorm[i];
     }
 
     // Tied embedding input gradient.
