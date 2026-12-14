@@ -75,7 +75,7 @@ def main() -> None:
         x = seq.unsqueeze(0)
         targets = x[:, 1:]
         opt.zero_grad(set_to_none=True)
-        hidden = model(x[:, :-1], return_hidden=True)  # [1, T-1, D]
+        hidden = model(x[:, :-1], return_hidden=True).unsqueeze(0)  # [1, T-1, D]
         cand = build_candidates(targets, counts, rng=rng)
         loss = sampled_candidate_softmax(
             hidden, model.tok_embeddings.weight, targets, cand

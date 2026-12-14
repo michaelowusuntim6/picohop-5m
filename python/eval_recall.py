@@ -37,7 +37,7 @@ def main() -> None:
         for s in samples:
             tokens = torch.tensor(s["tokens"][:args.ctx], dtype=torch.long)
             with torch.no_grad():
-                logits = model(tokens)[-1]
+                logits = model(tokens)  # already the final-position logits [V]
             top = torch.topk(logits, args.top_k).indices.tolist()
             correct += int(s["answer"] in top)
         total_correct += correct

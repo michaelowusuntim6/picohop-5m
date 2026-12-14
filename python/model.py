@@ -159,6 +159,10 @@ class PicoHopModel(nn.Module):
         cfg = self.cfg
         if use_fp8_kv is None:
             use_fp8_kv = cfg.use_fp8_kv
+        if tokens.dim() == 2:  # accept [1, T] as well as [T]
+            if tokens.shape[0] != 1:
+                raise ValueError("PicoHopModel.forward supports batch size 1 only")
+            tokens = tokens[0]
         T = tokens.shape[0]
         assert 0 < T <= cfg.max_seq_len
         N = cfg.n_q_heads
