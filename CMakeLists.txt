@@ -29,6 +29,7 @@ set(PICOHOP_CORE_SOURCES
   cpp/src/gemm.cpp
   cpp/src/kernels.cpp
   cpp/src/thread_pool.cpp
+  cpp/src/backward.cpp
 )
 
 add_library(picohop_core STATIC ${PICOHOP_CORE_SOURCES})
@@ -52,6 +53,9 @@ target_link_libraries(test_gemm PRIVATE picohop_core)
 
 add_executable(test_kernels tests/test_kernels.cpp)
 target_link_libraries(test_kernels PRIVATE picohop_core)
+
+add_executable(test_backward tests/test_backward.cpp)
+target_link_libraries(test_backward PRIVATE picohop_core)
 
 enable_testing()
 add_test(NAME tokenizer COMMAND test_tokenizer)

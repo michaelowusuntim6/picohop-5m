@@ -79,6 +79,8 @@ public:
     int threads() const { return pool_ ? pool_->size() : 1; }
 
     const ModelHeader& header() const { return w_.header; }
+    ModelWeights& weights() { return w_; }
+    const ModelWeights& weights() const { return w_; }
     const HybridKVCache& kv() const { return kv_; }
 
 private:

@@ -1,0 +1,489 @@
+#include "backward.hpp"
+
+#include "gemm.hpp"
+#include "kernels.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+
+namespace picohop {
+namespace {
+
+void transpose(const float* src, float* dst, int rows, int cols) {
+    for (int i = 0; i < rows; ++i) {
+        for (int j = 0; j < cols; ++j) {
+            dst[static_cast<size_t>(j) * rows + i] = src[static_cast<size_t>(i) * cols + j];
+        }
+    }
+}
+
+void weight_grad(float* dW, const float* dY, const float* X,
+                 int rows, int cols, int S, std::vector<float>& tmp) {
+    tmp.resize(static_cast<size_t>(rows) * S);
+    transpose(dY, tmp.data(), S, rows);
+    gemm(dW, tmp.data(), X, rows, cols, S);
+}
+
+}  // namespace
+
+void Trainer::rms_forward(const float* x, const float* g, float* y, float* inv,
+                          int rows, int n, float eps) {
+    for (int r = 0; r < rows; ++r) {
+        const float* xr = x + static_cast<size_t>(r) * n;
+        float* yr = y + static_cast<size_t>(r) * n;
+        float ss = 0;
+        for (int i = 0; i < n; ++i) ss += xr[i] * xr[i];
+        const float iv = 1.0f / std::sqrt(ss / n + eps);
+        inv[r] = iv;
+        for (int i = 0; i < n; ++i) yr[i] = xr[i] * iv * g[i];
+    }
+}
+
+void Trainer::rms_backward(const float* dy, const float* x, const float* inv,
+                           const float* g, float* dx, float* dg, int rows, int n) {
+    std::vector<float> dgacc(static_cast<size_t>(n), 0.0f);
+    for (int r = 0; r < rows; ++r) {
+        const float* xr = x + static_cast<size_t>(r) * n;
+        const float* dr = dy + static_cast<size_t>(r) * n;
+        float* out = dx + static_cast<size_t>(r) * n;
+        const float iv = inv[r];
+        float dot = 0;
+        for (int i = 0; i < n; ++i) dot += dr[i] * g[i] * xr[i];
+        const float c = dot * iv * iv * iv / static_cast<float>(n);
+        for (int i = 0; i < n; ++i) {
+            out[i] = dr[i] * g[i] * iv - xr[i] * c;
+            dgacc[static_cast<size_t>(i)] += dr[i] * xr[i] * iv;
+        }
+    }
+    if (dg) std::copy(dgacc.begin(), dgacc.end(), dg);
+}
+
+void Trainer::rope_forward(float* v, int S, int hd) const {
+    const int np = hd / 2;
+    for (int t = 0; t < S; ++t) {
+        for (int i = 0; i < np; ++i) {
+            const float c = cos_[static_cast<size_t>(t) * np + i];
+            const float s = sin_[static_cast<size_t>(t) * np + i];
+            float* p = v + static_cast<size_t>(t) * hd + 2 * i;
+            const float a = p[0], b = p[1];
+            p[0] = a * c - b * s;
+            p[1] = a * s + b * c;
+        }
+    }
+}
+
+void Trainer::rope_backward(const float* din, float* out, int S, int hd) const {
+    const int np = hd / 2;
+    for (int t = 0; t < S; ++t) {
+        for (int i = 0; i < np; ++i) {
+            const float c = cos_[static_cast<size_t>(t) * np + i];
+            const float s = sin_[static_cast<size_t>(t) * np + i];
+            const float* p = din + static_cast<size_t>(t) * hd + 2 * i;
+            float* o = out + static_cast<size_t>(t) * hd + 2 * i;
+            o[0] = p[0] * c + p[1] * s;
+            o[1] = -p[0] * s + p[1] * c;
+        }
+    }
+}
+
+bool Trainer::load(const std::string& path, int threads) {
+    if (!model_.load(path)) return false;
+    model_.set_threads(threads);
+    const ModelHeader& h = model_.header();
+    const int T = static_cast<int>(h.max_seq_len);
+    const int np = static_cast<int>(h.head_dim()) / 2;
+    cos_.resize(static_cast<size_t>(T) * np);
+    sin_.resize(static_cast<size_t>(T) * np);
+    for (int t = 0; t < T; ++t) {
+        for (int i = 0; i < np; ++i) {
+            const double freq = std::pow(static_cast<double>(h.rope_theta),
+                                         -2.0 * i / static_cast<double>(h.head_dim()));
+            const double a = t * freq;
+            cos_[static_cast<size_t>(t) * np + i] = static_cast<float>(std::cos(a));
+            sin_[static_cast<size_t>(t) * np + i] = static_cast<float>(std::sin(a));
+        }
+    }
+    acts_.resize(h.n_layers);
+    zero_grads();
+    return true;
+}
+
+void Trainer::set_threads(int n) { model_.set_threads(n); }
+
+void Trainer::refresh_transposed() {
+    ModelWeights& W = model_.weights();
+    const auto& h = model_.header();
+    transpose(W.tok_embeddings.data(), W.tok_embeddings_t.data(),
+              static_cast<int>(h.vocab_size), static_cast<int>(h.d_model));
+    for (auto& lw : W.layers) {
+        transpose(lw.wq.data(), lw.wq_t.data(),
+                  static_cast<int>(h.d_model), static_cast<int>(h.d_model));
+        if (lw.has_kv) {
+            transpose(lw.wk.data(), lw.wk_t.data(),
+                      static_cast<int>(h.head_dim()), static_cast<int>(h.d_model));
+            transpose(lw.wv.data(), lw.wv_t.data(),
+                      static_cast<int>(h.head_dim()), static_cast<int>(h.d_model));
+        }
+        transpose(lw.wo.data(), lw.wo_t.data(),
+                  static_cast<int>(h.d_model), static_cast<int>(h.d_model));
+        transpose(lw.w_gate.data(), lw.wgate_t.data(),
+                  static_cast<int>(h.d_ff), static_cast<int>(h.d_model));
+        transpose(lw.w_up.data(), lw.wup_t.data(),
+                  static_cast<int>(h.d_ff), static_cast<int>(h.d_model));
+        transpose(lw.w_down.data(), lw.wdown_t.data(),
+                  static_cast<int>(h.d_model), static_cast<int>(h.d_ff));
+    }
+}
+
+void Trainer::zero_grads() {
+    const ModelHeader& h = model_.header();
+    ModelWeights& w = model_.weights();
+    emb_grad_.assign(w.tok_embeddings.size(), 0.0f);
+    grads_.resize(h.n_layers);
+    for (uint32_t l = 0; l < h.n_layers; ++l) {
+        LayerGrad& g = grads_[l];
+        LayerWeights& lw = w.layers[l];
+        g.has_kv = lw.has_kv;
+        g.attn_norm.assign(lw.attn_norm.size(), 0.0f);
+        g.q_norm.assign(lw.q_norm.size(), 0.0f);
+        g.k_norm.assign(lw.k_norm.size(), 0.0f);
+        g.ffn_norm.assign(lw.ffn_norm.size(), 0.0f);
+        g.wq.assign(lw.wq.size(), 0.0f);
+        if (lw.has_kv) { g.wk.assign(lw.wk.size(), 0.0f); g.wv.assign(lw.wv.size(), 0.0f); }
+        g.wo.assign(lw.wo.size(), 0.0f);
+        g.w_gate.assign(lw.w_gate.size(), 0.0f);
+        g.w_up.assign(lw.w_up.size(), 0.0f);
+        g.w_down.assign(lw.w_down.size(), 0.0f);
+    }
+}
+
+float Trainer::forward_backward(const uint16_t* tokens, int S,
+                                const std::vector<uint16_t>& candidates,
+                                bool do_backward) {
+    const ModelHeader& h = model_.header();
+    ModelWeights& W = model_.weights();
+    const int D = static_cast<int>(h.d_model);
+    const int Hq = static_cast<int>(h.n_q_heads);
+    const int HH = static_cast<int>(h.n_q_heads * h.head_dim());
+    const int hd = static_cast<int>(h.head_dim());
+    const int F = static_cast<int>(h.d_ff);
+    const int C = static_cast<int>(candidates.size());
+    const float eps = h.rms_norm_eps;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+    std::vector<float> x(static_cast<size_t>(S) * D);
+    for (int t = 0; t < S; ++t) {
+        const float* e = W.tok_embeddings.data() + static_cast<size_t>(tokens[t]) * D;
+        std::copy(e, e + D, x.begin() + static_cast<size_t>(t) * D);
+    }
+
+    for (uint32_t l = 0; l < h.n_layers; ++l) {
+        LayerWeights& lw = W.layers[l];
+        Acts& a = acts_[l];
+        a.x = x;
+        a.xn.resize(x.size()); a.inv_attn.resize(S);
+        rms_forward(x.data(), lw.attn_norm.data(), a.xn.data(), a.inv_attn.data(), S, D, eps);
+
+        a.qraw.resize(static_cast<size_t>(S) * HH);
+        gemm(a.qraw.data(), a.xn.data(), lw.wq_t.data(), S, HH, D);
+        a.qnorm = a.qraw;
+        a.inv_q.resize(static_cast<size_t>(S) * Hq);
+        for (int t = 0; t < S; ++t) {
+            for (int q = 0; q < Hq; ++q) {
+                float* v = a.qnorm.data() + static_cast<size_t>(t) * HH + q * hd;
+                float iv = 0;
+                rms_forward(v, lw.q_norm.data(), v, &iv, 1, hd, eps);
+                a.inv_q[static_cast<size_t>(t) * Hq + q] = iv;
+            }
+        }
+        a.qfinal = a.qnorm;
+        rope_forward(a.qfinal.data(), S, HH);
+
+        const bool even = (l % 2 == 0);
+        const bool global_pair = ((l / 2) % 2 == 1);
+        if (even) {
+            a.kraw.resize(static_cast<size_t>(S) * hd);
+            a.v.resize(static_cast<size_t>(S) * hd);
+            gemm(a.kraw.data(), a.xn.data(), lw.wk_t.data(), S, hd, D);
+            gemm(a.v.data(), a.xn.data(), lw.wv_t.data(), S, hd, D);
+            a.ksrc.resize(a.kraw.size()); a.krd.resize(a.kraw.size());
+            a.inv_ks.resize(S); a.inv_kr.resize(S);
+            rms_forward(a.kraw.data(), lw.k_norm.data(), a.ksrc.data(), a.inv_ks.data(), S, hd, eps);
+            rms_forward(a.kraw.data(), W.layers[l + 1].k_norm.data(),
+                        a.krd.data(), a.inv_kr.data(), S, hd, eps);
+            rope_forward(a.ksrc.data(), S, hd);
+            rope_forward(a.krd.data(), S, hd);
+            a.kfinal = a.ksrc;
+            a.kpair = a.krd;
+            acts_[l + 1].kfinal = a.krd;  // reader's finalized key
+            acts_[l + 1].v = a.v;         // shared value
+            (void)global_pair;
+        }
+
+        // Attention with saved lse; no S x S matrix.
+        a.o.assign(static_cast<size_t>(S) * HH, 0.0f);
+        a.lse.resize(static_cast<size_t>(S) * Hq);
+        for (int t = 0; t < S; ++t) {
+            const int lo = global_pair ? 0 : std::max(0, t - static_cast<int>(h.swa_window) + 1);
+            for (int q = 0; q < Hq; ++q) {
+                const float* qi = a.qfinal.data() + static_cast<size_t>(t) * HH + q * hd;
+                float mx = -std::numeric_limits<float>::infinity();
+                for (int j = lo; j <= t; ++j) {
+                    const float* kj = a.kfinal.data() + static_cast<size_t>(j) * hd;
+                    float s = 0;
+                    for (int i = 0; i < hd; ++i) s += qi[i] * kj[i];
+                    mx = std::max(mx, s * scale);
+                }
+                float sum = 0;
+                std::vector<float> p(static_cast<size_t>(t - lo + 1));
+                for (int j = lo; j <= t; ++j) {
+                    const float* kj = a.kfinal.data() + static_cast<size_t>(j) * hd;
+                    float s = 0;
+                    for (int i = 0; i < hd; ++i) s += qi[i] * kj[i];
+                    p[static_cast<size_t>(j - lo)] = std::exp(s * scale - mx);
+                    sum += p[static_cast<size_t>(j - lo)];
+                }
+                a.lse[static_cast<size_t>(t) * Hq + q] = mx + std::log(sum);
+                float* oi = a.o.data() + static_cast<size_t>(t) * HH + q * hd;
+                for (int j = lo; j <= t; ++j) {
+                    const float alpha = p[static_cast<size_t>(j - lo)] / sum;
+                    const float* vj = a.v.data() + static_cast<size_t>(j) * hd;
+                    for (int i = 0; i < hd; ++i) oi[i] += alpha * vj[i];
+                }
+            }
+        }
+
+        a.x1.resize(x.size());
+        gemm(a.x1.data(), a.o.data(), lw.wo_t.data(), S, D, HH);
+        for (size_t i = 0; i < x.size(); ++i) a.x1[i] += x[i];
+
+        a.xf.resize(x.size()); a.inv_ffn.resize(S);
+        rms_forward(a.x1.data(), lw.ffn_norm.data(), a.xf.data(), a.inv_ffn.data(), S, D, eps);
+        a.gate.resize(static_cast<size_t>(S) * F);
+        a.up.resize(static_cast<size_t>(S) * F);
+        a.actv.resize(static_cast<size_t>(S) * F);
+        a.down.resize(x.size());
+        gemm(a.gate.data(), a.xf.data(), lw.wgate_t.data(), S, F, D);
+        gemm(a.up.data(), a.xf.data(), lw.wup_t.data(), S, F, D);
+        swiglu_act(a.gate.data(), a.up.data(), a.actv.data(), S * F);
+        gemm(a.down.data(), a.actv.data(), lw.wdown_t.data(), S, D, F);
+        x = a.x1;
+        for (size_t i = 0; i < x.size(); ++i) x[i] += a.down[i];
+    }
+
+    std::vector<float> yfinal(x.size()), invfinal(S);
+    rms_forward(x.data(), W.final_norm.data(), yfinal.data(), invfinal.data(), S, D, eps);
+
+    // Sampled-candidate logits and loss.
+    std::vector<float> cw(static_cast<size_t>(C) * D);
+    for (int c = 0; c < C; ++c) {
+        std::copy(W.tok_embeddings.data() + static_cast<size_t>(candidates[c]) * D,
+                  W.tok_embeddings.data() + (static_cast<size_t>(candidates[c]) + 1) * D,
+                  cw.begin() + static_cast<size_t>(c) * D);
+    }
+    std::vector<float> logits(static_cast<size_t>(S) * C);
+    gemm(logits.data(), yfinal.data(), cw.data(), S, C, D);
+    float loss = 0;
+    std::vector<float> probs(static_cast<size_t>(S) * C);
+    for (int t = 0; t < S; ++t) {
+        const uint16_t target = tokens[(t + 1) % S];
+        float mx = -std::numeric_limits<float>::infinity();
+        for (int c = 0; c < C; ++c) mx = std::max(mx, logits[static_cast<size_t>(t) * C + c]);
+        float sum = 0;
+        for (int c = 0; c < C; ++c) {
+            probs[static_cast<size_t>(t) * C + c] = std::exp(logits[static_cast<size_t>(t) * C + c] - mx);
+            sum += probs[static_cast<size_t>(t) * C + c];
+        }
+        for (int c = 0; c < C; ++c) probs[static_cast<size_t>(t) * C + c] /= sum;
+        int ti = -1;
+        for (int c = 0; c < C; ++c) if (candidates[c] == target) { ti = c; break; }
+        const float margin = (ti >= 0) ? logits[static_cast<size_t>(t) * C + ti] - mx
+                                       : (float)(target - candidates[0]);
+        loss += mx + std::log(sum) - margin;
+    }
+    loss /= static_cast<float>(S);
+    if (!do_backward) return loss;
+
+    // ---- Backward ------------------------------------------------------
+    std::vector<float> dlogits(static_cast<size_t>(S) * C, 0.0f);
+    for (int t = 0; t < S; ++t) {
+        const uint16_t target = tokens[(t + 1) % S];
+        const float* y = yfinal.data() + static_cast<size_t>(t) * D;
+        for (int c = 0; c < C; ++c) {
+            float p = probs[static_cast<size_t>(t) * C + c];
+            if (candidates[c] == target) p -= 1.0f;
+            const float w = p / static_cast<float>(S);
+            dlogits[static_cast<size_t>(t) * C + c] = w;
+            // Tied output projection: EVERY candidate row receives a gradient.
+            float* ge = emb_grad_.data() + static_cast<size_t>(candidates[c]) * D;
+            for (int i = 0; i < D; ++i) ge[i] += w * y[i];
+        }
+    }
+    std::vector<float> dy(static_cast<size_t>(S) * D);
+    // dY = dlogits @ Wcand  (Wcand row-major [C,D])
+    gemm(dy.data(), dlogits.data(), cw.data(), S, D, C);
+    std::vector<float> dy_final(static_cast<size_t>(S) * D);
+    rms_backward(dy.data(), x.data(), invfinal.data(), W.final_norm.data(),
+                 dy_final.data(), nullptr, S, D);
+
+    std::vector<float> tmp;
+    std::vector<float> dcur = dy_final;  // gradient wrt current layer output
+    for (int l = static_cast<int>(h.n_layers) - 1; l >= 0; --l) {
+        LayerWeights& lw = W.layers[static_cast<size_t>(l)];
+        LayerGrad& g = grads_[static_cast<size_t>(l)];
+        Acts& a = acts_[static_cast<size_t>(l)];
+        // FFN backward
+        weight_grad(g.w_down.data(), dcur.data(), a.actv.data(), D, F, S, tmp);
+        std::vector<float> dh(static_cast<size_t>(S) * F);
+        gemm(dh.data(), dcur.data(), lw.w_down.data(), S, F, D);
+        std::vector<float> dg(static_cast<size_t>(S) * F), du(static_cast<size_t>(S) * F);
+        for (size_t i = 0; i < dh.size(); ++i) {
+            const float sig = 1.0f / (1.0f + std::exp(-a.gate[i]));
+            const float silu_p = sig * (1.0f + a.gate[i] * (1.0f - sig));
+            dg[i] = dh[i] * a.up[i] * silu_p;
+            du[i] = dh[i] * (a.gate[i] * sig);
+        }
+        weight_grad(g.w_gate.data(), dg.data(), a.xf.data(), F, D, S, tmp);
+        weight_grad(g.w_up.data(), du.data(), a.xf.data(), F, D, S, tmp);
+        std::vector<float> dxf(static_cast<size_t>(S) * D);
+        gemm(dxf.data(), dg.data(), lw.w_gate.data(), S, D, F);
+        std::vector<float> add(static_cast<size_t>(S) * D);
+        gemm(add.data(), du.data(), lw.w_up.data(), S, D, F);
+        for (size_t i = 0; i < dxf.size(); ++i) dxf[i] += add[i];
+        std::vector<float> dx1(static_cast<size_t>(S) * D);
+        rms_backward(dxf.data(), a.x1.data(), a.inv_ffn.data(), lw.ffn_norm.data(),
+                     dx1.data(), g.ffn_norm.data(), S, D);
+
+        // Attention residual gradient
+        std::vector<float> dattn(static_cast<size_t>(S) * D);
+        for (size_t i = 0; i < dattn.size(); ++i) dattn[i] = dcur[i] + dx1[i];
+        weight_grad(g.wo.data(), dattn.data(), a.o.data(), D, HH, S, tmp);
+        std::vector<float> doatt(static_cast<size_t>(S) * HH);
+        gemm(doatt.data(), dattn.data(), lw.wo.data(), S, HH, D);
+
+        std::vector<float> dq(static_cast<size_t>(S) * HH, 0.0f);
+        std::vector<float> dkself(static_cast<size_t>(S) * hd, 0.0f);
+        std::vector<float> dvself(static_cast<size_t>(S) * hd, 0.0f);
+        for (int q = 0; q < Hq; ++q) {
+            for (int t = 0; t < S; ++t) {
+                const int lo = ((l / 2) % 2 == 1) ? 0
+                    : std::max(0, t - static_cast<int>(h.swa_window) + 1);
+                const float* qi = a.qfinal.data() + static_cast<size_t>(t) * HH + q * hd;
+                const float* doi = doatt.data() + static_cast<size_t>(t) * HH + q * hd;
+                const float* oi = a.o.data() + static_cast<size_t>(t) * HH + q * hd;
+                float Di = 0;
+                for (int i = 0; i < hd; ++i) Di += doi[i] * oi[i];
+                float* dqi = dq.data() + static_cast<size_t>(t) * HH + q * hd;
+                const float lse = a.lse[static_cast<size_t>(t) * Hq + q];
+                for (int j = lo; j <= t; ++j) {
+                    const float* kj = a.kfinal.data() + static_cast<size_t>(j) * hd;
+                    const float* vj = a.v.data() + static_cast<size_t>(j) * hd;
+                    float s = 0, dp = 0;
+                    for (int i = 0; i < hd; ++i) { s += qi[i] * kj[i]; dp += doi[i] * vj[i]; }
+                    const float p = std::exp(s * scale - lse);
+                    const float ds = p * (dp - Di);
+                    float* dkj = dkself.data() + static_cast<size_t>(j) * hd;
+                    float* dvj = dvself.data() + static_cast<size_t>(j) * hd;
+                    for (int i = 0; i < hd; ++i) {
+                        dqi[i] += scale * ds * kj[i];
+                        dkj[i] += scale * ds * qi[i];
+                        dvj[i] += p * doi[i];
+                    }
+                }
+            }
+        }
+
+        // Q: RoPE + QK-norm backward.
+        std::vector<float> dqinv(static_cast<size_t>(S) * HH, 0.0f);
+        rope_backward(dq.data(), dqinv.data(), S, HH);
+        std::vector<float> dqraw(static_cast<size_t>(S) * HH);
+        std::vector<float> dqg(static_cast<size_t>(hd), 0.0f);
+        for (int t = 0; t < S; ++t) {
+            for (int q = 0; q < Hq; ++q) {
+                const size_t off = static_cast<size_t>(t) * HH + q * hd;
+                float dgq[32];
+                rms_backward(dqinv.data() + off, a.qraw.data() + off,
+                             &a.inv_q[static_cast<size_t>(t) * Hq + q],
+                             lw.q_norm.data(), dqraw.data() + off, dgq, 1, hd);
+                for (int i = 0; i < hd; ++i) dqg[static_cast<size_t>(i)] += dgq[i];
+            }
+        }
+        for (size_t i = 0; i < dqg.size(); ++i) g.q_norm[i] += dqg[i];
+
+        std::vector<float> dxn(static_cast<size_t>(S) * D);
+        gemm(dxn.data(), dqraw.data(), lw.wq.data(), S, D, HH);
+        weight_grad(g.wq.data(), dqraw.data(), a.xn.data(), HH, D, S, tmp);
+
+        // K/V gradients: reader contributions accumulate into the source.
+        if (l % 2 == 1) {
+            Acts& src = acts_[static_cast<size_t>(l - 1)];
+            if (src.dk_pair_accum.empty()) {
+                src.dk_pair_accum.assign(static_cast<size_t>(S) * hd, 0.0f);
+                src.dv_pair_accum.assign(static_cast<size_t>(S) * hd, 0.0f);
+            }
+            // Store the Reader's gradient in FINAL-key space: its k_norm
+            // differs from the Source's, so they must be inverted separately.
+            for (size_t i = 0; i < dkself.size(); ++i) src.dk_pair_accum[i] += dkself[i];
+            for (size_t i = 0; i < dvself.size(); ++i) src.dv_pair_accum[i] += dvself[i];
+        } else {
+            std::vector<float> dvtot = dvself;
+            Acts& self = acts_[static_cast<size_t>(l)];
+            std::vector<float> dkpair;
+            if (!self.dk_pair_accum.empty()) {
+                dkpair = self.dk_pair_accum;
+                for (size_t i = 0; i < dvtot.size(); ++i) dvtot[i] += self.dv_pair_accum[i];
+                self.dk_pair_accum.clear(); self.dv_pair_accum.clear();
+            }
+            std::vector<float> dkinv_self(static_cast<size_t>(S) * hd);
+            std::vector<float> dkinv_pair(static_cast<size_t>(S) * hd, 0.0f);
+            rope_backward(dkself.data(), dkinv_self.data(), S, hd);
+            if (!dkpair.empty()) rope_backward(dkpair.data(), dkinv_pair.data(), S, hd);
+            std::vector<float> dkraw(static_cast<size_t>(S) * hd, 0.0f);
+            std::vector<float> tmpk(static_cast<size_t>(S) * hd);
+            for (int t = 0; t < S; ++t) {
+                const size_t off = static_cast<size_t>(t) * hd;
+                float dg0[32], dg1[32];
+                rms_backward(dkinv_self.data() + off, a.kraw.data() + off, &a.inv_ks[t],
+                             lw.k_norm.data(), tmpk.data() + off, dg0, 1, hd);
+                for (int i = 0; i < hd; ++i) {
+                    dkraw[off + static_cast<size_t>(i)] += tmpk[off + static_cast<size_t>(i)];
+                    g.k_norm[static_cast<size_t>(i)] += dg0[i];
+                }
+                if (!dkpair.empty()) {
+                    rms_backward(dkinv_pair.data() + off, a.kraw.data() + off, &a.inv_kr[t],
+                                 W.layers[static_cast<size_t>(l) + 1].k_norm.data(),
+                                 tmpk.data() + off, dg1, 1, hd);
+                    for (int i = 0; i < hd; ++i) {
+                        dkraw[off + static_cast<size_t>(i)] += tmpk[off + static_cast<size_t>(i)];
+                    }
+                    (void)dg1;  // reader k_norm is fixed: no parameter update
+                }
+            }
+            weight_grad(g.wk.data(), dkraw.data(), a.xn.data(), hd, D, S, tmp);
+            weight_grad(g.wv.data(), dvtot.data(), a.xn.data(), hd, D, S, tmp);
+            std::vector<float> add(static_cast<size_t>(S) * D);
+            gemm(add.data(), dkraw.data(), lw.wk.data(), S, D, hd);
+            for (size_t i = 0; i < dxn.size(); ++i) dxn[i] += add[i];
+            gemm(add.data(), dvtot.data(), lw.wv.data(), S, D, hd);
+            for (size_t i = 0; i < dxn.size(); ++i) dxn[i] += add[i];
+        }
+
+        std::vector<float> dgate(static_cast<size_t>(S) * D);
+        rms_backward(dxn.data(), a.x.data(), a.inv_attn.data(), lw.attn_norm.data(),
+                     dgate.data(), g.attn_norm.data(), S, D);
+        dcur = dgate;  // residual addition already handled
+    }
+
+    // Tied embedding input gradient.
+    // dcur is the gradient wrt x of layer 0 (embedding output).
+    for (int t = 0; t < S; ++t) {
+        float* ge = emb_grad_.data() + static_cast<size_t>(tokens[t]) * D;
+        const float* d = dcur.data() + static_cast<size_t>(t) * D;
+        for (int i = 0; i < D; ++i) ge[i] += d[i];
+    }
+    return loss;
+}
+
+}  // namespace picohop
