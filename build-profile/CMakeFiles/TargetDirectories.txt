@@ -1,8 +1,0 @@
-/home/mike/Documents/picohop-5m/build-profile/CMakeFiles/picohop_core.dir
-/home/mike/Documents/picohop-5m/build-profile/CMakeFiles/prep_data.dir
-/home/mike/Documents/picohop-5m/build-profile/CMakeFiles/infer.dir
-/home/mike/Documents/picohop-5m/build-profile/CMakeFiles/test_tokenizer.dir
-/home/mike/Documents/picohop-5m/build-profile/CMakeFiles/test_kv_cache.dir
-/home/mike/Documents/picohop-5m/build-profile/CMakeFiles/test.dir
-/home/mike/Documents/picohop-5m/build-profile/CMakeFiles/edit_cache.dir
-/home/mike/Documents/picohop-5m/build-profile/CMakeFiles/rebuild_cache.dir

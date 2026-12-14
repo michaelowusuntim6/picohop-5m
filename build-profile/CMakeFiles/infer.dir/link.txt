@@ -1,1 +1,0 @@
-/usr/bin/c++ -DPROFILE -O3 -march=native -DNDEBUG -Wl,--dependency-file=CMakeFiles/infer.dir/link.d CMakeFiles/infer.dir/cpp/src/infer.cpp.o -o /home/mike/Documents/picohop-5m/bin/infer  libpicohop_core.a

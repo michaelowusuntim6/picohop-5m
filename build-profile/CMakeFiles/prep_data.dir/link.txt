@@ -1,1 +1,0 @@
-/usr/bin/c++ -DPROFILE -O3 -march=native -DNDEBUG -Wl,--dependency-file=CMakeFiles/prep_data.dir/link.d CMakeFiles/prep_data.dir/cpp/src/prep_data.cpp.o -o /home/mike/Documents/picohop-5m/bin/prep_data  libpicohop_core.a

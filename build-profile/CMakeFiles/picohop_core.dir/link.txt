@@ -1,2 +1,0 @@
-/usr/bin/ar qc libpicohop_core.a CMakeFiles/picohop_core.dir/cpp/src/tokenizer.cpp.o CMakeFiles/picohop_core.dir/cpp/src/mmap_loader.cpp.o CMakeFiles/picohop_core.dir/cpp/src/fp8_kv.cpp.o CMakeFiles/picohop_core.dir/cpp/src/kv_cache.cpp.o CMakeFiles/picohop_core.dir/cpp/src/model.cpp.o
-/usr/bin/ranlib libpicohop_core.a

@@ -1,1 +1,0 @@
-/usr/bin/c++ -DPROFILE -O3 -march=native -DNDEBUG -Wl,--dependency-file=CMakeFiles/test_kv_cache.dir/link.d CMakeFiles/test_kv_cache.dir/tests/test_kv_cache.cpp.o -o /home/mike/Documents/picohop-5m/bin/test_kv_cache  libpicohop_core.a
