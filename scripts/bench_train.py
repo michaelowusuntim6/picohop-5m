@@ -134,7 +134,7 @@ def main() -> int:
     if args.mode in ("stage1", "both"):
         steps = 5 if args.smoke else 200
         warmup = 0 if args.smoke else 5
-        result["stage1"] = run_mode("stage1", 4, 1024, steps, warmup, counts)
+        result["stage1"] = run_mode("stage1", 4, 2048, steps, warmup, counts)
     if args.mode in ("stage2", "both"):
         steps = 5 if args.smoke else 50
         warmup = 0 if args.smoke else 5

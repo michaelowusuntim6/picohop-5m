@@ -39,7 +39,7 @@ picohop-5m/
 │   ├── losses.py               # Sampled Candidate Softmax + Count-Aware Embedding LR hook
 │   ├── dataset_loader.py       # Zero-copy numpy.memmap reader for .shard files
 │   ├── gen_multihop_data.py    # Synthetic generator: NIAH, pointer chasing, variable state
-│   ├── train.py                # Two-stage curriculum (Stage 1: 1K ctx -> Stage 2: 4K ctx)
+│   ├── train.py                # Two-stage curriculum (Stage 1: 2K ctx -> Stage 2: 4K ctx)
 │   ├── eval_recall.py          # Automated needle-in-a-haystack & multi-hop depth benchmark
 │   ├── export_weights.py       # Serializes PyTorch checkpoint -> 64B-aligned model.bin (incl. FP8 flags)
 │   └── csa2_router.py          # Defines Source/Reader layer assignment and validates routing table

@@ -312,3 +312,52 @@ further gain would need a deeper kernel rework or a recipe change (Stage 1 at
 2,048 context would likely pass because GLA makes the global path linear; that
 option was **not** applied). Per the gate, fixes and honest numbers are
 committed with **no `v0.3.0` tag**.
+
+## 12. Phase 11e: Stage 1 moved to 2,048 context (measured, not released)
+
+Stage 1 training context moved from 1,024 to 2,048 tokens in `python/train.py`,
+`scripts/run_pipeline.sh`, `scripts/bench_train.py`, and the `bin/train` default
+(`cpp/src/train.cpp`). Stage 2 remains 4,096; the token-budget split is
+unchanged. The smoke pipeline now runs 8,192 Stage-1 tokens (4 samples × 2,048)
+instead of 2,000.
+
+### Correctness (all pass)
+
+- `test_gla_ref` ✅ (double FD T=4 < 1e-6, T=16 < 1e-5, kernel-vs-double)
+- `test_backward` ✅ (mini + GLA mini + full, 0 outside gradcheck bound)
+- `test_gemm`, `test_kernels`, `test_kv_cache`, `test_tokenizer` ✅
+- 32-token parity **8.956e-06** (<1e-5) ✅
+- 4K parity FP16 **3.466e-05** (<1e-4), FP8 **3.466e-05** (<1e-2) ✅
+
+### Speed at 2,048 (release build, i5-3210M, 4 threads)
+
+| Case | Phase 11d (1,024) | **Phase 11e (2,048)** | PyTorch | Gate | Result |
+|---|---:|---:|---:|---:|---:|
+| Stage 1, 20 steps | 422.4 tok/s | **397.9 tok/s** (397.9 / 397.0 / 401.6) | 296.39 | ≥444 | ❌ (1.34× PT, 0.90× gate) |
+| Stage 2 (4K), 6 steps | 395.6 tok/s | **395.5 tok/s** | 92.32 | ≥138 | ✅ (4.28× PT) |
+| Prefill @ 4K | 388.5 tok/s | **401.8 tok/s** | 39.64 | — | 10.14× |
+
+Stage-1 runs: 397.9 / 397.0 / 401.6 tok/s; median **397.9** (spread 1.2%).
+
+The move did **not** help Stage 1. With `swa_window = 512`, the 1,024-context
+run had a larger fraction of ramp-up positions whose local window is shorter
+than 512 (average window ≈384 vs ≈448 at 2,048). Local softmax is ~44% of the
+step, so the 17% increase in average attended positions outweighs the extra
+per-step amortization.
+
+### Fresh profile (manual timers, 1 thread, 1 step @ 2,048)
+
+| Section | % of step |
+|---|---:|
+| bwd softmax attn (local SWA) | 32.2% |
+| bwd FFN | 26.7% |
+| fwd wo+FFN | 12.1% |
+| fwd softmax attn | 11.5% |
+| bwd GLA | 5.4% |
+
+### Release decision
+
+**Stage 1 speed gate not met at 2,048; no `v0.3.0` tag.** Per the Phase 11e
+instructions no further context increase (3,072/4,096) was attempted. The
+remaining ceiling is structural: the local SWA backward is still the largest
+single cost and the AVX1-tiled GEMM path is already in use.

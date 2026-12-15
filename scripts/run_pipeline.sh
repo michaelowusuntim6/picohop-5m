@@ -14,7 +14,7 @@ bash "${ROOT_DIR}/scripts/build_cpp.sh"
 bash "${ROOT_DIR}/scripts/prepare_corpus.sh"
 
 STEPS=5
-TOKENS=2000
+TOKENS=8192
 SAMPLES=20
 if [ "$SMOKE" -eq 0 ]; then
   STEPS=200
@@ -22,7 +22,7 @@ if [ "$SMOKE" -eq 0 ]; then
   SAMPLES=2000
 fi
 
-"${PY}" "${ROOT_DIR}/python/train.py" --stage 1 --ctx 1024 --tokens "${TOKENS}" \
+"${PY}" "${ROOT_DIR}/python/train.py" --stage 1 --ctx 2048 --tokens "${TOKENS}" \
   --steps "${STEPS}" --data "${ROOT_DIR}/data/stage1.shard" \
   --out "${ROOT_DIR}/checkpoints/stage1.pt"
 

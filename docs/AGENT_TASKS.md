@@ -77,9 +77,9 @@ This document defines the exact implementation roadmap, verification gates, hard
 - **Files to Create**: `python/gen_multihop_data.py`, `python/train.py`, `python/eval_recall.py`, `scripts/prepare_corpus.sh`, `scripts/run_pipeline.sh`.
 - **Requirements**:
   - `python/gen_multihop_data.py` generates: NIAH (4,096 tokens), 2-Hop and 3-Hop Pointer Chasing, Variable State Tracking, Short-context CoT.
-  - `python/train.py` executes Stage 1 (1,024 ctx, 85–90% tokens) then Stage 2 (4,096 ctx, 10–15% tokens). **Do NOT enable gradient checkpointing** — at 5M parameters, RAM is never the constraint.
+  - `python/train.py` executes Stage 1 (2,048 ctx, 85–90% tokens) then Stage 2 (4,096 ctx, 10–15% tokens). **Do NOT enable gradient checkpointing** — at 5M parameters, RAM is never the constraint.
   - `python/eval_recall.py` evaluates accuracy across needle depths (0%, 25%, 50%, 75%, 100% of 4K) and logs CPU tokens/sec.
-- **Gate**: `bash scripts/run_pipeline.sh --smoke-test` runs Stage 1 for **2,000 total tokens** and Stage 2 for **20 samples @ 4,096 context**. Verify: (i) finite decreasing loss over 5 steps, (ii) successful weight export, (iii) C++ inference on checkpoint, (iv) printed CPU tok/s. **Full training is explicitly out of scope for automated execution.**
+- **Gate**: `bash scripts/run_pipeline.sh --smoke-test` runs Stage 1 for **8,192 total tokens (4 samples @ 2,048 context)** and Stage 2 for **20 samples @ 4,096 context**. Verify: (i) finite decreasing loss over 5 steps, (ii) successful weight export, (iii) C++ inference on checkpoint, (iv) printed CPU tok/s. **Full training is explicitly out of scope for automated execution.**
 - **Checkpoint**: `git commit -m "milestone-5: complete synthetic recall generator, training loop, and benchmarks"`
 
 ### Milestone 6: CSA2 + FP8 Integration Verification

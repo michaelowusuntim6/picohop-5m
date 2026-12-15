@@ -1,6 +1,6 @@
 """Two-stage curriculum training with sampled candidate softmax.
 
-Stage 1: 1,024-token context (85-90% of training tokens).
+Stage 1: 2,048-token context (85-90% of training tokens).
 Stage 2: 4,096-token context (10-15%) with synthetic multi-hop recall.
 Gradient checkpointing is intentionally disabled: at 5M params RAM is not the
 constraint, and recompute would only slow this CPU-only target down.
@@ -24,6 +24,11 @@ def make_samples(args) -> list[torch.Tensor]:
     if args.data and os.path.exists(args.data):
         ds = ShardDataset(args.data)
         n = args.tokens if args.stage == 1 else args.samples * args.ctx
+        if args.stage == 1:
+            # One sample per context-sized window, so a token budget of
+            # k*ctx exercises k distinct Stage-1 samples at the new context.
+            count = max(1, (n + args.ctx - 1) // args.ctx)
+            return [ds.get_batch(i, 1, args.ctx)[0][0] for i in range(count)]
         return [ds.get_batch(0, 1, min(args.ctx, max(8, n)))[0][0]]
     kind = "short" if args.stage == 1 else "2hop"
     n = max(2, args.tokens // args.ctx) if args.stage == 1 else args.samples
@@ -34,7 +39,7 @@ def make_samples(args) -> list[torch.Tensor]:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage", type=int, choices=[1, 2], default=1)
-    ap.add_argument("--ctx", type=int, default=1024)
+    ap.add_argument("--ctx", type=int, default=2048)
     ap.add_argument("--tokens", type=int, default=2000)
     ap.add_argument("--samples", type=int, default=20)
     ap.add_argument("--steps", type=int, default=5)

@@ -28,7 +28,7 @@ struct Arg {
     float eps = 1e-8f;
     int steps = 200;
     int batch = 4;
-    int seq = 1024;
+    int seq = 2048;
     int threads = 4;
     int log_every = 10;
     int checkpoint_every = 500;
@@ -122,7 +122,7 @@ int main(int argc, char** argv) {
     if (a.shards.empty()) {
         std::fprintf(stderr,
             "Usage: train --shards <dir|file> [--init model.bin] [--stage 1|2] [--batch 4]\n"
-            "             [--seq 1024] [--steps 200] [--lr 3e-4] [--warmup 20]\n"
+            "             [--seq 2048] [--steps 200] [--lr 3e-4] [--warmup 20]\n"
             "             [--weight-decay 0.1] [--grad-clip 1.0] [--threads 4]\n"
             "             [--log-every 10] [--checkpoint-every 500] [--checkpoint-dir dir]\n"
             "             [--resume ckpt] [--seed 42] [--full-softmax] [--smoke] [--full]\n");
