@@ -409,20 +409,21 @@ the pool.
 `cpp/src/thread_pool.cpp` now detects topology dynamically from
 `/sys/devices/system/cpu/cpu*/topology/` (this machine: CPU0/1 = core 0,
 CPU2/3 = core 1) and can pin workers with `pthread_setaffinity_np`. Candidate
-medians (Stage-1 forward+backward, autotune, 2 measured steps after 1 warmup):
+medians over three autotune repetitions (each: 1 warmup + 2 measured
+forward+backward steps at 4x2048):
 
-| Candidate | Threads | CPUs | tok/s |
+| Candidate | Threads | CPUs | Median tok/s |
 |---|---:|---|---:|
-| unpinned (chosen) | 4 | OS-scheduled | **452.6** |
-| phys-even | 2 | {0,2} | 282.4 |
-| phys-odd | 2 | {1,3} | 270.6 |
-| smt-same-core | 2 | {0,1} | 217.9 |
-| all-cpus pinned | 4 | {0,1,2,3} | 449.0 |
+| unpinned (chosen) | 4 | OS-scheduled | **456.9** |
+| phys-even | 2 | {0,2} | 280.2 |
+| phys-odd | 2 | {1,3} | 268.2 |
+| smt-same-core | 2 | {0,1} | 215.0 |
+| all-cpus pinned | 4 | {0,1,2,3} | 452.8 |
 
 Two threads pinned one-per-physical-core are **much slower** than four logical
-threads on this workload (278 vs 452), and same-core SMT is worst (218, which
+threads on this workload (280 vs 457), and same-core SMT is worst (215, which
 confirms the contention hypothesis but not the "pin to physical cores" remedy).
-The best pinned candidate (`all-cpus`) is 0.8% slower than unpinned, below the
+The best pinned candidate (`all-cpus`) is 0.9% slower than unpinned, below the
 5% gate, so the selector keeps **unpinned** and persists that choice.
 
 ### Final speed (release build, i5-3210M, 4 threads)
