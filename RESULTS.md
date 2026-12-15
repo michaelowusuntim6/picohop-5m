@@ -270,3 +270,45 @@ All correctness and parity gates pass. The Stage-2 speed gate passes, but the
 Stage-1 gate (≥444 tok/s) does not, so per the Phase 11 plan the working GLA
 implementation and these honest measurements are committed **without a
 `v0.3.0` tag**.
+
+## 11. Phase 11d: Stage 1 profiling and softmax/kernel fixes (working tree, not released)
+
+Profile (`docs/PHASE11D_PROFILE.md`, gprof + manual section timers) showed GLA
+was **not** the Stage 1 bottleneck (3.6% of step time). The actual hotspot was
+the scalar local SWA softmax attention: 67.9% of a Stage 1 step (21.8% forward,
+46.1% backward), with FFN GEMMs at 21.0% and GLA at 4.8%.
+
+### Fixes (3 iterations)
+
+1. AVX1-vectorized local SWA softmax forward/backward in
+   `cpp/src/backward.cpp` (hd=32 dot/axpy, preloaded q/do, dqi/oi kept in YMM
+   registers across the j loop, cached forward scores). No formula change.
+2. Thread pool: calling thread executes one chunk instead of blocking
+   (`cpp/src/thread_pool.cpp`), removing idle-main overhead.
+3. Tiled GEMM threshold relaxed to allow N/K>=32 (`cpp/src/gemm.cpp`) so hd=32
+   projections use the tiled kernel.
+
+### Correctness (unchanged)
+
+- `test_gla_ref` ✅, `test_backward` ✅, `test_kernels` ✅, `test_gemm` ✅
+- 4K parity: **3.466e-05** (FP16/FP8), 32-token **7.823e-06** ✅
+
+### Speed
+
+| Case | Phase 11c | **Phase 11d** | PyTorch | Gate | Result |
+|---|---:|---:|---:|---:|---:|
+| Stage 1 (4×1024, 4 th) | 253.1 tok/s | **422.4 tok/s** | 296.39 | ≥444 | ❌ (1.42× PT, 0.95× gate) |
+| Stage 2 (1×4096, 4 th) | 234.2 tok/s | **395.6 tok/s** | 92.32 | ≥138 | ✅ (4.28× PT) |
+| 1-thread Stage 1 | 194.6 tok/s | **375.6 tok/s** | — | — | 1.12× 4-thread scaling |
+
+Stable Stage 1 measurements (20-step): 421.3 / 422.4 / 422.5 tok/s.
+
+### Release decision
+
+Stage 1 is still below the 444 tok/s gate after three profile-driven fix
+iterations (best 422 tok/s). The remaining cost is backward FFN GEMMs (~26% of
+post-fix step) and the still-quadratic local SWA softmax backward (~30%). A
+further gain would need a deeper kernel rework or a recipe change (Stage 1 at
+2,048 context would likely pass because GLA makes the global path linear; that
+option was **not** applied). Per the gate, fixes and honest numbers are
+committed with **no `v0.3.0` tag**.

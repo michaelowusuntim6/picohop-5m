@@ -7,9 +7,51 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <immintrin.h>
+#ifdef PROFILE_TRAIN
+#include <chrono>
+#include <cstdio>
+#endif
 
 namespace picohop {
 namespace {
+
+#ifdef PROFILE_TRAIN
+struct ProfAcc { double sec[16] = {}; long n[16] = {}; };
+inline ProfAcc& prof_acc() { static ProfAcc a; return a; }
+static const char* const kProfNames[16] = {
+    "fwd qkv/norm/rope", "fwd GLA", "fwd softmax attn", "fwd wo+ffn",
+    "fwd loss", "bwd ffn", "bwd wo", "bwd softmax attn", "bwd GLA",
+    "bwd qkv/wgrad", "bwd loss", "unused", "unused", "unused", "unused", "unused"};
+using ProfClock = std::chrono::steady_clock;
+inline void prof_add(int i, ProfClock::time_point t0) {
+    auto& a = prof_acc();
+    a.sec[i] += std::chrono::duration<double>(ProfClock::now() - t0).count();
+    ++a.n[i];
+}
+struct ProfReport {
+    ~ProfReport() {
+        auto& a = prof_acc();
+        std::fprintf(stderr, "\n[PROFILE_TRAIN] section totals (one thread):\n");
+        double tot = 0.0;
+        for (int i = 0; i < 16; ++i) tot += a.sec[i];
+        for (int i = 0; i < 11; ++i) {
+            if (a.n[i] == 0) continue;
+            std::fprintf(stderr, "  %-20s %8.3f s  %5.1f%%  (%ld calls, %.3f ms each)\n",
+                         kProfNames[i], a.sec[i],
+                         100.0 * a.sec[i] / (tot > 0 ? tot : 1.0), a.n[i],
+                         1000.0 * a.sec[i] / a.n[i]);
+        }
+        std::fprintf(stderr, "  %-20s %8.3f s\n", "sum of sections", tot);
+    }
+};
+static ProfReport g_prof_report;
+#define PROF_NOW() ProfClock::now()
+#define PROF_ADD(i, t0) prof_add((i), (t0))
+#else
+#define PROF_NOW() 0
+#define PROF_ADD(i, t0) ((void)0)
+#endif
 
 void transpose(const float* src, float* dst, int rows, int cols) {
     for (int i = 0; i < rows; ++i) {
@@ -226,6 +268,7 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
     for (uint32_t l = 0; l < h.n_layers; ++l) {
         LayerWeights& lw = W.layers[l];
         Acts& a = acts_[l];
+        auto pt = PROF_NOW();
         a.x = x;
         a.xn.resize(x.size()); a.inv_attn.resize(S);
         rms_forward(x.data(), lw.attn_norm.data(), a.xn.data(), a.inv_attn.data(), S, D, eps);
@@ -265,6 +308,7 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
             acts_[l + 1].v = a.v;         // shared value
             (void)global_pair;
         }
+        PROF_ADD(0, pt); pt = PROF_NOW();
 
         a.o.assign(static_cast<size_t>(S) * HH, 0.0f);
         if (global_pair && h.use_gla) {
@@ -295,35 +339,64 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
                     const int lo = global_pair ? 0
                         : std::max(0, t - static_cast<int>(h.swa_window) + 1);
                     const float* qi = a.qfinal.data() + static_cast<size_t>(t) * HH + q * hd;
+                    // AVX1 dot (hd==32). Preload qi to avoid reloading per j.
+                    const __m256 qi0 = _mm256_loadu_ps(qi);
+                    const __m256 qi1 = _mm256_loadu_ps(qi + 8);
+                    const __m256 qi2 = _mm256_loadu_ps(qi + 16);
+                    const __m256 qi3 = _mm256_loadu_ps(qi + 24);
+                    auto dotq = [&](const float* kj) -> float {
+                        __m256 acc = _mm256_mul_ps(qi0, _mm256_loadu_ps(kj));
+                        acc = _mm256_add_ps(acc, _mm256_mul_ps(qi1, _mm256_loadu_ps(kj + 8)));
+                        acc = _mm256_add_ps(acc, _mm256_mul_ps(qi2, _mm256_loadu_ps(kj + 16)));
+                        acc = _mm256_add_ps(acc, _mm256_mul_ps(qi3, _mm256_loadu_ps(kj + 24)));
+                        __m128 lo4 = _mm256_castps256_ps128(acc);
+                        __m128 hi4 = _mm256_extractf128_ps(acc, 1);
+                        __m128 s4 = _mm_add_ps(lo4, hi4);
+                        s4 = _mm_hadd_ps(s4, s4);
+                        s4 = _mm_hadd_ps(s4, s4);
+                        return _mm_cvtss_f32(s4);
+                    };
+                    p.resize(static_cast<size_t>(t - lo + 1));
                     float mx = -std::numeric_limits<float>::infinity();
                     for (int j = lo; j <= t; ++j) {
                         const float* kj = a.kfinal.data() + static_cast<size_t>(j) * hd;
-                        float s = 0;
-                        for (int i = 0; i < hd; ++i) s += qi[i] * kj[i];
-                        mx = std::max(mx, s * scale);
+                        const float sc = dotq(kj) * scale;
+                        p[static_cast<size_t>(j - lo)] = sc;
+                        mx = std::max(mx, sc);
                     }
                     float sum = 0;
-                    p.resize(static_cast<size_t>(t - lo + 1));
                     for (int j = lo; j <= t; ++j) {
-                        const float* kj = a.kfinal.data() + static_cast<size_t>(j) * hd;
-                        float s = 0;
-                        for (int i = 0; i < hd; ++i) s += qi[i] * kj[i];
-                        p[static_cast<size_t>(j - lo)] = std::exp(s * scale - mx);
-                        sum += p[static_cast<size_t>(j - lo)];
+                        const float w = std::exp(p[static_cast<size_t>(j - lo)] - mx);
+                        p[static_cast<size_t>(j - lo)] = w;
+                        sum += w;
                     }
                     a.lse[static_cast<size_t>(t) * Hq + q] = mx + std::log(sum);
                     float* oi = a.o.data() + static_cast<size_t>(t) * HH + q * hd;
+                    const float inv_sum = 1.0f / sum;
+                    __m256 o0 = _mm256_loadu_ps(oi);
+                    __m256 o1 = _mm256_loadu_ps(oi + 8);
+                    __m256 o2 = _mm256_loadu_ps(oi + 16);
+                    __m256 o3 = _mm256_loadu_ps(oi + 24);
                     for (int j = lo; j <= t; ++j) {
-                        const float alpha = p[static_cast<size_t>(j - lo)] / sum;
+                        const float alpha = p[static_cast<size_t>(j - lo)] * inv_sum;
                         const float* vj = a.v.data() + static_cast<size_t>(j) * hd;
-                        for (int i = 0; i < hd; ++i) oi[i] += alpha * vj[i];
+                        const __m256 av = _mm256_set1_ps(alpha);
+                        o0 = _mm256_add_ps(o0, _mm256_mul_ps(av, _mm256_loadu_ps(vj)));
+                        o1 = _mm256_add_ps(o1, _mm256_mul_ps(av, _mm256_loadu_ps(vj + 8)));
+                        o2 = _mm256_add_ps(o2, _mm256_mul_ps(av, _mm256_loadu_ps(vj + 16)));
+                        o3 = _mm256_add_ps(o3, _mm256_mul_ps(av, _mm256_loadu_ps(vj + 24)));
                     }
+                    _mm256_storeu_ps(oi, o0);
+                    _mm256_storeu_ps(oi + 8, o1);
+                    _mm256_storeu_ps(oi + 16, o2);
+                    _mm256_storeu_ps(oi + 24, o3);
                 }
             }
         };
         if (pool && S >= 128) pool->parallel_for(Hq, attend_range);
         else attend_range(0, Hq);
         }  // end softmax branch
+        PROF_ADD((global_pair && h.use_gla) ? 1 : 2, pt); pt = PROF_NOW();
 
         a.x1.resize(x.size());
         gemm(a.x1.data(), a.o.data(), lw.wo_t.data(), S, D, HH);
@@ -343,8 +416,10 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
         for (size_t i = 0; i < x.size(); ++i) x[i] += a.down[i];
         if (debug_layers_.size() == h.n_layers) debug_layers_[l] = x;
         else debug_layers_.push_back(x);
+        PROF_ADD(3, pt);
     }
 
+    auto pt_loss = PROF_NOW();
     std::vector<float> yfinal(x.size()), invfinal(S);
     rms_forward(x.data(), W.final_norm.data(), yfinal.data(), invfinal.data(), S, D, eps);
     debug_hidden_ = yfinal;
@@ -384,9 +459,11 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
         loss += mx + std::log(sum) - target_logit;
     }
     loss /= static_cast<float>(S);
+    PROF_ADD(4, pt_loss);
     if (!do_backward) return loss;
 
     // ---- Backward ------------------------------------------------------
+    auto pt_bwd = PROF_NOW();
     std::vector<float> dlogits(static_cast<size_t>(S) * C, 0.0f);
     for (int t = 0; t < S; ++t) {
         const uint16_t target = tokens[(t + 1) % S];
@@ -411,12 +488,14 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
 
     std::vector<float> tmp;
     std::vector<float> dcur = dy_final;  // gradient wrt current layer output
+    PROF_ADD(10, pt_bwd);
     for (int l = static_cast<int>(h.n_layers) - 1; l >= 0; --l) {
         LayerWeights& lw = W.layers[static_cast<size_t>(l)];
         LayerGrad& g = grads_[static_cast<size_t>(l)];
         Acts& a = acts_[static_cast<size_t>(l)];
         const bool even = (l % 2 == 0);
         const bool global_pair = ((l / 2) % 2 == 1);
+        auto pt = PROF_NOW();
         // FFN backward
         weight_grad(g.w_down.data(), dcur.data(), a.actv.data(), D, F, S, tmp);
         std::vector<float> dh(static_cast<size_t>(S) * F);
@@ -433,6 +512,7 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
         std::vector<float> dx1(static_cast<size_t>(S) * D);
         rms_backward(dxf.data(), a.x1.data(), a.inv_ffn.data(), lw.ffn_norm.data(),
                      dx1.data(), g.ffn_norm.data(), S, D);
+        PROF_ADD(5, pt); pt = PROF_NOW();
 
         // Attention residual gradient
         std::vector<float> dattn(static_cast<size_t>(S) * D);
@@ -440,6 +520,7 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
         weight_grad(g.wo.data(), dattn.data(), a.o.data(), D, HH, S, tmp);
         std::vector<float> doatt(static_cast<size_t>(S) * HH);
         gemm(doatt.data(), dattn.data(), lw.wo.data(), S, HH, D);
+        PROF_ADD(6, pt); pt = PROF_NOW();
 
         std::vector<float> dq(static_cast<size_t>(S) * HH, 0.0f);
         std::vector<float> dkself(static_cast<size_t>(S) * hd, 0.0f);
@@ -479,6 +560,7 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
             dgb.resize(static_cast<size_t>(S) * D);
             gemm(dga.data(), a.dalpha.data(), gl.w_alpha.data(), S, D, hd);
             gemm(dgb.data(), a.dbeta.data(), gl.w_beta.data(), S, D, hd);
+            PROF_ADD(8, pt); pt = PROF_NOW();
         } else {
         // Per-head dK/dV buffers avoid cross-thread races; reduced afterwards.
         std::vector<std::vector<float>> dk_head(static_cast<size_t>(Hq),
@@ -495,25 +577,76 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
                 const float* qi = a.qfinal.data() + static_cast<size_t>(t) * HH + q * hd;
                 const float* doi = doatt.data() + static_cast<size_t>(t) * HH + q * hd;
                 const float* oi = a.o.data() + static_cast<size_t>(t) * HH + q * hd;
-                float Di = 0;
-                for (int i = 0; i < hd; ++i) Di += doi[i] * oi[i];
+                const __m256 qi0 = _mm256_loadu_ps(qi);
+                const __m256 qi1 = _mm256_loadu_ps(qi + 8);
+                const __m256 qi2 = _mm256_loadu_ps(qi + 16);
+                const __m256 qi3 = _mm256_loadu_ps(qi + 24);
+                const __m256 do0 = _mm256_loadu_ps(doi);
+                const __m256 do1 = _mm256_loadu_ps(doi + 8);
+                const __m256 do2 = _mm256_loadu_ps(doi + 16);
+                const __m256 do3 = _mm256_loadu_ps(doi + 24);
+                auto dot4 = [&](const __m256& a0, const __m256& a1, const __m256& a2, const __m256& a3,
+                                const float* b) -> float {
+                    __m256 acc = _mm256_mul_ps(a0, _mm256_loadu_ps(b));
+                    acc = _mm256_add_ps(acc, _mm256_mul_ps(a1, _mm256_loadu_ps(b + 8)));
+                    acc = _mm256_add_ps(acc, _mm256_mul_ps(a2, _mm256_loadu_ps(b + 16)));
+                    acc = _mm256_add_ps(acc, _mm256_mul_ps(a3, _mm256_loadu_ps(b + 24)));
+                    __m128 lo4 = _mm256_castps256_ps128(acc);
+                    __m128 hi4 = _mm256_extractf128_ps(acc, 1);
+                    __m128 s4 = _mm_add_ps(lo4, hi4);
+                    s4 = _mm_hadd_ps(s4, s4);
+                    s4 = _mm_hadd_ps(s4, s4);
+                    return _mm_cvtss_f32(s4);
+                };
+                float Di = dot4(do0, do1, do2, do3, oi);
                 float* dqi = dq.data() + static_cast<size_t>(t) * HH + q * hd;
                 const float lse = a.lse[static_cast<size_t>(t) * Hq + q];
+                __m256 dq0 = _mm256_loadu_ps(dqi);
+                __m256 dq1 = _mm256_loadu_ps(dqi + 8);
+                __m256 dq2 = _mm256_loadu_ps(dqi + 16);
+                __m256 dq3 = _mm256_loadu_ps(dqi + 24);
                 for (int j = lo; j <= t; ++j) {
                     const float* kj = a.kfinal.data() + static_cast<size_t>(j) * hd;
                     const float* vj = a.v.data() + static_cast<size_t>(j) * hd;
-                    float s = 0, dp = 0;
-                    for (int i = 0; i < hd; ++i) { s += qi[i] * kj[i]; dp += doi[i] * vj[i]; }
-                    const float p = std::exp(s * scale - lse);
-                    const float ds = p * (dp - Di);
+                    const float p = std::exp(dot4(qi0, qi1, qi2, qi3, kj) * scale - lse);
+                    const float ds = p * (dot4(do0, do1, do2, do3, vj) - Di);
                     float* dkj = dkself + static_cast<size_t>(j) * hd;
                     float* dvj = dvself + static_cast<size_t>(j) * hd;
-                    for (int i = 0; i < hd; ++i) {
-                        dqi[i] += scale * ds * kj[i];
-                        dkj[i] += scale * ds * qi[i];
-                        dvj[i] += p * doi[i];
-                    }
+                    const __m256 sds = _mm256_set1_ps(scale * ds);
+                    const __m256 pv = _mm256_set1_ps(p);
+                    // unrolled for hd==32
+                    __m256 kv = _mm256_loadu_ps(kj);      __m256 qv = _mm256_loadu_ps(qi);
+                    __m256 dkv = _mm256_loadu_ps(dkj);    __m256 dov = _mm256_loadu_ps(doi);
+                    __m256 dvv = _mm256_loadu_ps(dvj);
+                    dq0 = _mm256_add_ps(dq0, _mm256_mul_ps(sds, kv));
+                    _mm256_storeu_ps(dkj, _mm256_add_ps(dkv, _mm256_mul_ps(sds, qv)));
+                    _mm256_storeu_ps(dvj, _mm256_add_ps(dvv, _mm256_mul_ps(pv, dov)));
+
+                    kv = _mm256_loadu_ps(kj + 8);  qv = _mm256_loadu_ps(qi + 8);
+                    dkv = _mm256_loadu_ps(dkj + 8); dov = _mm256_loadu_ps(doi + 8);
+                    dvv = _mm256_loadu_ps(dvj + 8);
+                    dq1 = _mm256_add_ps(dq1, _mm256_mul_ps(sds, kv));
+                    _mm256_storeu_ps(dkj + 8, _mm256_add_ps(dkv, _mm256_mul_ps(sds, qv)));
+                    _mm256_storeu_ps(dvj + 8, _mm256_add_ps(dvv, _mm256_mul_ps(pv, dov)));
+
+                    kv = _mm256_loadu_ps(kj + 16); qv = _mm256_loadu_ps(qi + 16);
+                    dkv = _mm256_loadu_ps(dkj + 16); dov = _mm256_loadu_ps(doi + 16);
+                    dvv = _mm256_loadu_ps(dvj + 16);
+                    dq2 = _mm256_add_ps(dq2, _mm256_mul_ps(sds, kv));
+                    _mm256_storeu_ps(dkj + 16, _mm256_add_ps(dkv, _mm256_mul_ps(sds, qv)));
+                    _mm256_storeu_ps(dvj + 16, _mm256_add_ps(dvv, _mm256_mul_ps(pv, dov)));
+
+                    kv = _mm256_loadu_ps(kj + 24); qv = _mm256_loadu_ps(qi + 24);
+                    dkv = _mm256_loadu_ps(dkj + 24); dov = _mm256_loadu_ps(doi + 24);
+                    dvv = _mm256_loadu_ps(dvj + 24);
+                    dq3 = _mm256_add_ps(dq3, _mm256_mul_ps(sds, kv));
+                    _mm256_storeu_ps(dkj + 24, _mm256_add_ps(dkv, _mm256_mul_ps(sds, qv)));
+                    _mm256_storeu_ps(dvj + 24, _mm256_add_ps(dvv, _mm256_mul_ps(pv, dov)));
                 }
+                _mm256_storeu_ps(dqi, dq0);
+                _mm256_storeu_ps(dqi + 8, dq1);
+                _mm256_storeu_ps(dqi + 16, dq2);
+                _mm256_storeu_ps(dqi + 24, dq3);
             }
         }
         };
@@ -526,6 +659,7 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
                 dvself[i] += dv_head[static_cast<size_t>(q)][i];
             }
         }
+        PROF_ADD(7, pt); pt = PROF_NOW();
         }  // end softmax backward branch
 
         // Q: RoPE + QK-norm backward.
@@ -613,6 +747,7 @@ float Trainer::forward_backward(const uint16_t* tokens, int S,
         // dattn directly, in addition to the gradient through norm1.
         dcur.resize(static_cast<size_t>(S) * D);
         for (size_t i = 0; i < dcur.size(); ++i) dcur[i] = dattn[i] + dnorm[i];
+        PROF_ADD(9, pt);
     }
 
     // Tied embedding input gradient.

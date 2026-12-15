@@ -54,16 +54,25 @@ void ThreadPool::parallel_for(int total, const std::function<void(int, int)>& fn
     const int nworkers = static_cast<int>(workers_.size());
     if (nworkers <= 1) { fn(0, total); return; }
     const int chunks = std::min(nworkers, total);
+    if (chunks <= 1) { fn(0, total); return; }
+    // Run one chunk on the calling thread to avoid wasting it on cond_wait.
     pthread_mutex_lock(&mu_);
-    pending_ = static_cast<size_t>(chunks);
+    pending_ = static_cast<size_t>(chunks - 1);
     queue_.clear();
-    queue_.reserve(static_cast<size_t>(chunks));
-    for (int i = chunks - 1; i >= 0; --i) {
+    queue_.reserve(static_cast<size_t>(chunks - 1));
+    for (int i = chunks - 1; i >= 1; --i) {
         const int b = static_cast<int>(static_cast<int64_t>(i) * total / chunks);
         const int e = static_cast<int>(static_cast<int64_t>(i + 1) * total / chunks);
         queue_.push_back(Job{&fn, b, e});
     }
     pthread_cond_broadcast(&cv_);
+    pthread_mutex_unlock(&mu_);
+
+    const int b0 = 0;
+    const int e0 = static_cast<int>(static_cast<int64_t>(1) * total / chunks);
+    fn(b0, e0);
+
+    pthread_mutex_lock(&mu_);
     while (pending_ != 0) pthread_cond_wait(&done_cv_, &mu_);
     pthread_mutex_unlock(&mu_);
 }

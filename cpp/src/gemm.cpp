@@ -87,8 +87,10 @@ void gemm_set_thread_pool(ThreadPool* pool) { g_pool = pool; }
 void gemm(float* C, const float* A, const float* B,
           int M, int N, int K, float beta) {
     if (M <= 0 || N <= 0 || K <= 0) return;
-    // Crossover measured on this CPU: packing only pays for >=64 in all dims.
-    if (M < 64 || N < 64 || K < 64) {
+    // Small shapes use the naive AVX path; tiled packing pays off for the
+    // main SxDxD and SxFxD GEMMs. Allow N/K>=32 so hd=32 projections/gate
+    // GEMMs (1024x32x128, 1024x128x32) use the tiled kernel.
+    if (M < 32 || N < 32 || K < 32) {
         gemm_naive(C, A, B, M, N, K, beta);
         return;
     }
