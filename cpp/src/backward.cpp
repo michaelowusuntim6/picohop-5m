@@ -184,7 +184,7 @@ bool Trainer::load(const std::string& path, int threads) {
     return true;
 }
 
-void Trainer::set_threads(int n) { model_.set_threads(n); }
+void Trainer::set_threads(int n, const std::vector<int> cpus) { model_.set_threads(n, cpus); }
 
 void Trainer::refresh_transposed() {
     ModelWeights& W = model_.weights();

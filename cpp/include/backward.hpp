@@ -20,7 +20,7 @@ public:
     };
 
     bool load(const std::string& path, int threads = 1);
-    void set_threads(int threads);
+    void set_threads(int threads, const std::vector<int> cpus = {});
 
     // Forward with sampled-candidate cross-entropy, then analytic backward.
     // Returns the scalar mean loss. Gradients accumulate in grads/emb_grad.

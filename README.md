@@ -99,7 +99,7 @@ To train and run a 24-layer neural model on standard multi-core CPUs without run
 
 4. **Minimal Runtime Dependencies**: Inference and data preprocessing run directly against the C standard library (`libc`, `libm`, `pthread`) without requiring external GPU runtimes or heavy BLAS libraries.
 
-A native C++17 training engine (`bin/train`, AVX1-tuned GEMM, fused kernels, hand-written backward, no external ML libraries) is included alongside the PyTorch reference (`python/train.py`). With GLA on the global pairs and SIMD softmax backward it measures **397.9 tok/s at Stage 1 (2,048 context)** (1.34× the 296.39 tok/s PyTorch baseline, gate ≥444 still missed) and **395.5 tok/s at Stage 2 / 4K** (4.28× the 92.32 tok/s baseline, gate passed), plus **401.8 tok/s parallel prefill at 4K** (10.1× the per-token baseline). The Stage-1 1.5× target is still missed, so the engine is provided but not released as a default training path and no `v0.3.0` tag exists.
+A native C++17 training engine (`bin/train`, AVX1-tuned GEMM, fused kernels, hand-written backward, no external ML libraries) is included alongside the PyTorch reference (`python/train.py`). With GLA on the global pairs, SIMD softmax backward, and a spill-free 6×16 GEMM microkernel it measures **452.6 tok/s at Stage 1 (2,048 context)** — 1.53× the 296.39 tok/s PyTorch baseline at 1,024 and **7.12×** the fair 63.61 tok/s PyTorch baseline at 2,048 — and **442.8 tok/s at Stage 2 / 4K** (4.80× the 92.32 tok/s baseline), plus **413.1 tok/s parallel prefill at 4K** (10.4× the per-token baseline). Released as **v0.3.0**.
 
 ## 4. How the Model Performs Long-Context Multi-Step Recall
 

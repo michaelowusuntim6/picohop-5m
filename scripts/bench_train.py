@@ -126,6 +126,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["stage1", "stage2", "both"], default="both")
     ap.add_argument("--smoke", action="store_true", help="tiny 5-step validation run")
+    ap.add_argument("--steps", type=int, default=None,
+                    help="measured steps (overrides the mode default)")
+    ap.add_argument("--warmup", type=int, default=None,
+                    help="warmup steps (overrides the mode default)")
+    ap.add_argument("--seq1", type=int, default=2048,
+                    help="Stage-1 sequence length (default 2048)")
     args = ap.parse_args()
 
     counts = np.ones(CONFIG.vocab_size, dtype=np.int64)
@@ -134,10 +140,18 @@ def main() -> int:
     if args.mode in ("stage1", "both"):
         steps = 5 if args.smoke else 200
         warmup = 0 if args.smoke else 5
-        result["stage1"] = run_mode("stage1", 4, 2048, steps, warmup, counts)
+        if args.steps is not None:
+            steps = args.steps
+        if args.warmup is not None:
+            warmup = args.warmup
+        result["stage1"] = run_mode("stage1", 4, args.seq1, steps, warmup, counts)
     if args.mode in ("stage2", "both"):
         steps = 5 if args.smoke else 50
         warmup = 0 if args.smoke else 5
+        if args.steps is not None:
+            steps = args.steps
+        if args.warmup is not None:
+            warmup = args.warmup
         result["stage2"] = run_mode("stage2", 1, 4096, steps, warmup, counts)
 
     print(json.dumps(result, indent=2))

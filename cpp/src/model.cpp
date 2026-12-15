@@ -214,13 +214,13 @@ bool Model::load(const std::string& path) {
     return true;
 }
 
-void Model::set_threads(int n) {
+void Model::set_threads(int n, const std::vector<int> cpus) {
     if (n <= 1) {
         gemm_set_thread_pool(nullptr);
         pool_.reset();
         return;
     }
-    pool_ = std::make_unique<ThreadPool>(n);
+    pool_ = std::make_unique<ThreadPool>(n, cpus);
     gemm_set_thread_pool(pool_.get());
 }
 

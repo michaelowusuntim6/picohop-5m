@@ -1,9 +1,11 @@
 #include "gemm.hpp"
+#include "thread_pool.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -60,7 +62,7 @@ void bench_one(const Shape& s) {
     auto B = make(bytes_b, seed);
     auto C = make(bytes_c, seed);
 
-    const int iters = (s.m >= 2048) ? 5 : (s.m >= 128 ? 50 : 200);
+    const int iters = (s.m >= 4096) ? 3 : (s.m >= 2048) ? 5 : (s.m >= 128 ? 50 : 200);
     for (int i = 0; i < 3; ++i) picohop::gemm(C.data(), A.data(), B.data(), s.m, s.n, s.k);
     const auto t0 = Clock::now();
     for (int i = 0; i < iters; ++i) {
@@ -76,10 +78,22 @@ void bench_one(const Shape& s) {
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--bench") {
+        const int threads = argc > 2 ? std::atoi(argv[2]) : 1;
+        picohop::ThreadPool* pool = nullptr;
+        if (threads > 1) {
+            pool = new picohop::ThreadPool(threads);
+            picohop::gemm_set_thread_pool(pool);
+        }
+        std::printf("GEMM bench: %d thread(s)\n", threads);
         bench_one({384, 128, 128});
         bench_one({128, 384, 128});
         bench_one({128, 128, 128});
         bench_one({4096, 128, 128});
+        bench_one({8192, 128, 128});
+        bench_one({8192, 384, 128});
+        bench_one({8192, 128, 384});
+        picohop::gemm_set_thread_pool(nullptr);
+        delete pool;
         return 0;
     }
     const int failures = correctness();

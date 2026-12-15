@@ -37,6 +37,8 @@ struct Arg {
     bool smoke = false;
     bool full = false;
     bool full_softmax = false;
+    bool autotune_affinity = false;
+    std::string affinity;
     std::string shards;
     std::string checkpoint_dir = "checkpoints";
     std::string resume;
@@ -116,6 +118,8 @@ int main(int argc, char** argv) {
         else if (k == "--full-softmax") a.full_softmax = true;
         else if (k == "--smoke") a.smoke = true;
         else if (k == "--full") a.full = true;
+        else if (k == "--autotune-affinity") a.autotune_affinity = true;
+        else if (k == "--affinity") a.affinity = next();
     }
     if (a.smoke) { a.steps = 5; a.checkpoint_every = 1000000; }
     if (a.stage == 2) a.seq = 4096;
@@ -125,7 +129,8 @@ int main(int argc, char** argv) {
             "             [--seq 2048] [--steps 200] [--lr 3e-4] [--warmup 20]\n"
             "             [--weight-decay 0.1] [--grad-clip 1.0] [--threads 4]\n"
             "             [--log-every 10] [--checkpoint-every 500] [--checkpoint-dir dir]\n"
-            "             [--resume ckpt] [--seed 42] [--full-softmax] [--smoke] [--full]\n");
+            "             [--resume ckpt] [--seed 42] [--full-softmax] [--smoke] [--full]\n"
+            "             [--autotune-affinity] [--affinity NAME]\n");
         return 1;
     }
 
@@ -152,6 +157,104 @@ int main(int argc, char** argv) {
     if (a.seq > static_cast<int>(h.max_seq_len)) {
         std::fprintf(stderr, "train: seq exceeds context\n");
         return 1;
+    }
+
+    // CPU affinity: explicit --affinity, a cached winner, or --autotune-affinity.
+    const std::string affinity_path = a.checkpoint_dir + "/affinity.txt";
+    if (!a.autotune_affinity && a.affinity.empty()) {
+        std::ifstream in(affinity_path);
+        if (in) {
+            std::string name;
+            if (in >> name) a.affinity = name;
+        }
+    }
+    if (a.autotune_affinity || !a.affinity.empty()) {
+        auto cands = ThreadPool::affinity_candidates(a.threads);
+        auto fmt_cpus = [](const std::vector<int>& cpus) {
+            std::string s = "{";
+            for (size_t i = 0; i < cpus.size(); ++i) {
+                if (i) s += ",";
+                s += std::to_string(cpus[i]);
+            }
+            return s + "}";
+        };
+        AffinityCandidate chosen{"unpinned", a.threads, {}};
+        bool have = false;
+        if (!a.affinity.empty()) {
+            for (const auto& c : cands) {
+                if (c.name == a.affinity) { chosen = c; have = true; break; }
+            }
+            if (!have) {
+                std::fprintf(stderr, "train: unknown affinity '%s' (available:",
+                             a.affinity.c_str());
+                for (const auto& c : cands) std::fprintf(stderr, " %s", c.name.c_str());
+                std::fprintf(stderr, ")\n");
+                return 1;
+            }
+        } else {
+            std::vector<uint16_t> s(static_cast<size_t>(a.seq) + 1);
+            std::vector<uint16_t> w(static_cast<size_t>(a.seq));
+            std::vector<uint16_t> cs;
+            const size_t need = std::min(s.size(), static_cast<size_t>(h.max_seq_len));
+            auto one_step = [&]() -> bool {
+                for (int b = 0; b < a.batch; ++b) {
+                    size_t got = loader.read(s.data(), need);
+                    if (got != need) {
+                        loader.reset();
+                        got = loader.read(s.data(), need);
+                    }
+                    if (got != need) return false;
+                    std::copy(s.begin(), s.begin() + a.seq, w.begin());
+                    cs.clear();
+                    for (int t = 1; t <= a.seq; ++t) {
+                        const uint16_t v = s[static_cast<size_t>(t)];
+                        if (std::find(cs.begin(), cs.end(), v) == cs.end()) cs.push_back(v);
+                    }
+                    for (uint32_t v = 0; v < h.vocab_size && cs.size() < 96; ++v) {
+                        if (std::find(cs.begin(), cs.end(), v) == cs.end()) {
+                            cs.push_back(static_cast<uint16_t>(v));
+                        }
+                    }
+                    tr.forward_backward(w.data(), a.seq, cs, true);
+                }
+                return true;
+            };
+            auto measure = [&](const AffinityCandidate& c) -> double {
+                tr.set_threads(c.threads, c.cpus);
+                tr.zero_grads();
+                loader.reset();
+                if (!one_step()) return 0.0;  // warmup
+                const auto t0 = Clock::now();
+                const int reps = 2;
+                for (int r = 0; r < reps; ++r) {
+                    if (!one_step()) return 0.0;
+                }
+                const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
+                tr.zero_grads();
+                return (static_cast<double>(reps) * a.batch * a.seq) / std::max(sec, 1e-9);
+            };
+            double baseline = 0.0;
+            double best = 0.0;
+            for (const auto& c : cands) {
+                const double tps = measure(c);
+                std::printf("affinity-%-14s threads=%d cpus=%s : %.1f tok/s\n",
+                            c.name.c_str(), c.threads, fmt_cpus(c.cpus).c_str(), tps);
+                std::fflush(stdout);
+                if (c.name == "unpinned") baseline = tps;
+                if (!have || tps > best) { best = tps; chosen = c; have = true; }
+            }
+            if (chosen.name != "unpinned" && baseline > 0.0 && best < baseline * 1.05) {
+                std::printf("affinity: pinned best %.1f < 5%% over unpinned %.1f; "
+                            "keeping unpinned\n", best, baseline);
+                chosen = AffinityCandidate{"unpinned", a.threads, {}};
+            }
+            ::mkdir(a.checkpoint_dir.c_str(), 0755);
+            std::ofstream out(affinity_path, std::ios::trunc);
+            if (out) out << chosen.name << "\n";
+            std::printf("affinity: selected %s\n", chosen.name.c_str());
+            std::fflush(stdout);
+        }
+        tr.set_threads(chosen.threads, chosen.cpus);
     }
     ModelWeights& W = tr.model().weights();
 

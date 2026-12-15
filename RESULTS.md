@@ -361,3 +361,90 @@ per-step amortization.
 instructions no further context increase (3,072/4,096) was attempted. The
 remaining ceiling is structural: the local SWA backward is still the largest
 single cost and the AVX1-tiled GEMM path is already in use.
+
+## 13. Phase 11f: fair baseline, SWA audit, GEMM efficiency, affinity (released v0.3.0)
+
+### Fair PyTorch baseline at 2,048
+
+The 444 gate was defined against the 296.39 tok/s PyTorch baseline at 1,024
+context. Re-measured with the same harness/seed at 2,048 (`scripts/bench_train.py
+--mode stage1 --warmup 2 --steps 5`, batch 4, 4 threads):
+
+| Baseline | tok/s | Context |
+|---|---:|---:|
+| PyTorch Stage 1 | 296.39 | 1,024 |
+| **PyTorch Stage 1 (fair)** | **63.61** | **2,048** |
+
+PyTorch's reference attention materialises a full T×T score matrix for every
+layer (including windowed local layers), so per-token cost is superlinear in
+context. At 2,048 the C++ / PyTorch ratio is **7.12×**; even against the old
+1,024 baseline it is **1.53×**. The 1.5× speedup intent is met.
+
+### SWA backward upper-triangle audit
+
+`cpp/src/backward.cpp` already loops `j` over `[max(0, t - swa_window + 1), t]`
+(`lo` in the forward and backward local branches), with no full-window masked
+loop. No upper-triangle work and no code change; correctness re-verified.
+
+### GEMM efficiency audit
+
+Training shapes (`8192x128x128`, `8192x384x128`, `8192x128x384`) single-thread:
+
+| Check | Finding | Action |
+|---|---|---|
+| Packing overhead | B pack was scalar; A pack already `memcpy`. Packing is <1% of each GEMM. | B pack → row `memcpy` (neutral, kept) |
+| `kc` unrolling | `#pragma GCC unroll 4` measured slightly slower (31.2 → 29.3 on 8192x128x128) | rejected |
+| Prefetch | `_mm_prefetch` 8 rows ahead dropped 31.2 → 26.1 | rejected |
+| Microkernel shape | 6×16 needs 12 acc + 2 B + 1 A + 1 product = 16 YMM, exactly the AVX1 register file. The old code kept all 6 A broadcasts live (20 values) and spilled. 4×24 would need 17 live; 8×12 is not an AVX1 multiple of 8. | fused A-broadcast loop (fix) |
+| Alignment | B panel already 64-byte aligned; A panel was a `std::vector` (16-byte) | 64-byte `alignas` A panel |
+
+Result: **26.1 → 31.0-32.8 GFLOP/s** single-thread on the training shapes
+(~+19-25%); 2-core peak on this Ivy Bridge is ~99 GFLOP/s, so the kernel is now
+~62-66% of one core's peak. Multi-threaded GEMM alone does not scale past ~32
+GFLOP/s (memory-bound), but the full step scales because attention also runs in
+the pool.
+
+### CPU affinity audit
+
+`cpp/src/thread_pool.cpp` now detects topology dynamically from
+`/sys/devices/system/cpu/cpu*/topology/` (this machine: CPU0/1 = core 0,
+CPU2/3 = core 1) and can pin workers with `pthread_setaffinity_np`. Candidate
+medians (Stage-1 forward+backward, autotune, 2 measured steps after 1 warmup):
+
+| Candidate | Threads | CPUs | tok/s |
+|---|---:|---|---:|
+| unpinned (chosen) | 4 | OS-scheduled | **452.6** |
+| phys-even | 2 | {0,2} | 282.4 |
+| phys-odd | 2 | {1,3} | 270.6 |
+| smt-same-core | 2 | {0,1} | 217.9 |
+| all-cpus pinned | 4 | {0,1,2,3} | 449.0 |
+
+Two threads pinned one-per-physical-core are **much slower** than four logical
+threads on this workload (278 vs 452), and same-core SMT is worst (218, which
+confirms the contention hypothesis but not the "pin to physical cores" remedy).
+The best pinned candidate (`all-cpus`) is 0.8% slower than unpinned, below the
+5% gate, so the selector keeps **unpinned** and persists that choice.
+
+### Final speed (release build, i5-3210M, 4 threads)
+
+| Case | Phase 11e | **Phase 11f** | PyTorch | Gate | Result |
+|---|---:|---:|---:|---:|---:|
+| Stage 1 @ 2,048 (4×2048) | 397.9 | **452.6** (452.6/452.7/452.2) | 296.39 @1K / 63.61 @2K | ≥444 | ✅ (1.53× / 7.12×) |
+| Stage 2 @ 4,096 (1×4096) | 395.5 | **442.8** (445.7/442.8/442.4) | 92.32 | ≥138 | ✅ (4.80×) |
+| Prefill @ 4K | 401.8 | **413.1** | 39.64 | — | 10.42× |
+
+Stage-1 spread across the three runs is 0.1%; Stage-2 spread is 0.7%.
+
+### Correctness (all gates pass)
+
+- `test_gla_ref` ✅ (double FD T=4/T=16, kernel-vs-double)
+- `test_backward` ✅ (mini + GLA mini + full)
+- `test_gemm` ✅ (20 shapes), `test_kernels` ✅, `test_kv_cache` ✅, `test_tokenizer` ✅
+- 32-token GLA parity **8.956e-06** (<1e-5) ✅
+- 4K parity FP16 **3.466e-05** (<1e-4), FP8 **3.466e-05** (<1e-2) ✅
+
+### Release decision
+
+Stage 1 @ 2,048 is **452.6 tok/s**, above the 444 gate and 1.53× the old
+PyTorch@1,024 baseline (7.12× the fair PyTorch@2,048 baseline). Tagged
+**v0.3.0**.

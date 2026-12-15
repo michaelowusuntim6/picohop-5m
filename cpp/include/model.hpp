@@ -81,7 +81,8 @@ public:
     bool forward_prefill(const uint16_t* tokens, size_t n, float* logits);
 
     // Persistent worker count for GEMM/attention (1 or 4 on this machine).
-    void set_threads(int n);
+    // A non-empty `cpus` set pins one worker per CPU.
+    void set_threads(int n, const std::vector<int> cpus = {});
     int threads() const { return pool_ ? pool_->size() : 1; }
     ThreadPool* pool() { return pool_.get(); }
 
